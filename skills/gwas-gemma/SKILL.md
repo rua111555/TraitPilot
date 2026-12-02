@@ -22,6 +22,9 @@ allowed-tools:
 
 **由编排 skill 调用**（`gwas-pipeline` 的 S2），也可独立使用。
 
+编排模式下，先用 `gwas_verify.py --association-input` 核对本轮 S1.5，再使用其返回的表型文件。
+每次 GEMMA 调用仅分析一个获准性状，同一轮多性状分别传 `--trait` 并使用各自的结果前缀。
+
 ## 输入
 
 | 来源 | 说明 |
@@ -107,35 +110,40 @@ mkdir -p "$(dirname "${LOG_FILE}")" "$(dirname "${DONE_FILE}")" "$(dirname "${PI
 rm -f "${DONE_FILE}"
 echo $$ > "${PID_FILE}"; trap 'rm -f "${PID_FILE}"' EXIT
 
-GEMMA="$(command -v gemma || find / -maxdepth 4 -name 'gemma*' -type f 2>/dev/null | head -1)"
-
 # 输入/输出占位（由 gwas-pipeline 生成脚本时替换为实际值）
 PREFIX="..."                  # PLINK 前缀（不带扩展名），与上游阶段一致
 PHE_TXT="..."                 # ⚠️ **单列**表型文件：只有值、按 .fam 顺序、无表头
 COVAR_TXT="..."               # 协变量文件（无表头）；不需要时留空
+TRAIT=""                      # 编排运行：多个获准性状时指定一个确切性状名
 BFILE="${PREFIX}.3.snp"
+ASSOC_PREFIX="$(basename "${PREFIX}")_GWAS"  # 多性状时为每个性状设不同的输出名
+
+VERIFIER="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "${RUN_DIR}/run.params.json")"
+PHE_TXT="$(python "${VERIFIER}" --stage 02_gemma --run-dir "${RUN_DIR}" \
+    --association-input --bfile "${BFILE}" --trait "${TRAIT}" --pheno "${PHE_TXT}")"
+GEMMA="$(command -v gemma || find / -maxdepth 4 -name 'gemma*' -type f 2>/dev/null | head -1)"
 
 # ⚠️ -gk 2 也要读表型：.fam 的表型列是 -9 时，不给 -p 会以
 #    `ERROR: Enforce failed for number of analyzed individuals equals 0` 失败。
 # ─── 亲缘 ───
-${GEMMA} -bfile "${BFILE}" -p "${PHE_TXT}" -gk 2 -o "${PREFIX}.kinship"
-KFILE=$(ls output/${PREFIX}.kinship.s*.txt 2>/dev/null | head -1)
+"${GEMMA}" -bfile "${BFILE}" -p "${PHE_TXT}" -gk 2 -o "${ASSOC_PREFIX}.kinship"
+KFILE=$(ls "output/${ASSOC_PREFIX}.kinship".s*.txt 2>/dev/null | head -1)
 if [ -z "${KFILE}" ]; then
-    echo "✗ GEMMA 没有产出亲缘矩阵（output/${PREFIX}.kinship.sXX.txt）" >&2
+    echo "✗ GEMMA 没有产出亲缘矩阵（output/${ASSOC_PREFIX}.kinship.sXX.txt）" >&2
     exit 1
 fi
-mv "${KFILE}" output/${PREFIX}.kinship.txt
+mv "${KFILE}" "output/${ASSOC_PREFIX}.kinship.txt"
 
 # ─── 关联（-lmm 4 全检验） ───
 # ⚠️ `-p` 的文件格式是**单列值**（实测：给成 `FID IID value` 三列时 GEMMA **不报错**，
 #    但 vg=ve=0、beta=0、se=0、p_wald=nan —— 整份结果是废的，rc 仍为 0）。
-${GEMMA} -bfile "${BFILE}" -p "${PHE_TXT}" \
-    -k output/${PREFIX}.kinship.txt \
+"${GEMMA}" -bfile "${BFILE}" -p "${PHE_TXT}" \
+    -k "output/${ASSOC_PREFIX}.kinship.txt" \
     ${COVAR_TXT:+-c "${COVAR_TXT}"} \
     -lmm 4 -maf 0.05 -miss 0.1 \
-    -o ${PREFIX}_GWAS
+    -o "${ASSOC_PREFIX}"
 
-cp output/${PREFIX}_GWAS.assoc.txt "${RUN_DIR}/out/"
+cp "output/${ASSOC_PREFIX}.assoc.txt" "${RUN_DIR}/out/"
 # ─── 阶段收尾：先校验，再决定写哪个标记 ───
 # 定位校验器：由 gwas-pipeline 生成脚本时写进 run.params.json 的 verifier_path
 #（**绝对路径** —— 本脚本位于 {RUN_DIR}/scripts/，与仓库无固定相对关系）。
@@ -158,7 +166,8 @@ if ! python "${VERIFIER}" \
         --stage 02_gemma \
         --run-dir "${RUN_DIR}" \
         --bfile "${BFILE}" \
-        --assoc "${RUN_DIR}/out/${PREFIX}_GWAS.assoc.txt"; then
+        --trait "${TRAIT:-}" --pheno "${PHE_TXT:-}" \
+        --assoc "${RUN_DIR}/out/${ASSOC_PREFIX:-${PREFIX}_GWAS}.assoc.txt"; then
     mkdir -p "$(dirname "${FAILED_FILE}")"
     {
         echo "stage=02_gemma"; echo "time=$(date '+%F %T')"

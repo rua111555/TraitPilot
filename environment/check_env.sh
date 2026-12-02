@@ -160,6 +160,11 @@ else
   in_env Agent gatk     "gatk4（MarkDup/BQSR/HC）"     "conda install -n Agent -c bioconda gatk4"
   in_env Agent fastp    "fastp（Stage 0.5 质控，可选）" "conda install -n Agent -c bioconda fastp"
   in_env Agent plink    "plink 1.9（GWAS 格式/质控）"  "conda install -n Agent -c bioconda plink"
+  if "$CONDA/envs/Agent/bin/python" -c 'import numpy, scipy' 2>/dev/null; then
+    c_ok "NumPy / SciPy（GWAS S1.5 SNP 遗传力）"
+  else
+    c_warn "GWAS S1.5 缺 NumPy 或 SciPy | conda install -n Agent -c conda-forge numpy scipy"
+  fi
   in_env Agent numactl  "numactl（NUMA 绑定，可选）"   "conda install -n Agent -c conda-forge numactl"
   in_env Agent java     "java（GATK/Parabricks 运行）" "conda install -n Agent -c conda-forge openjdk"
 fi

@@ -1,6 +1,6 @@
 # TraitPilot — 面向基因组与表型分析的科研 Agent
 
-TraitPilot 将自然语言指令转成可审阅的分析步骤、脚本和工具调用。仓库内置 19 个技能，覆盖全基因组测序（WGS）分析、全基因组关联分析（GWAS）、表型提取和表型–基因型对齐。可通过浏览器或命令行使用，无需 Claude Code。
+TraitPilot 将自然语言指令转成可审阅的分析步骤、脚本和工具调用。仓库内置 20 个技能，覆盖全基因组测序（WGS）分析、全基因组关联分析（GWAS）、SNP 遗传力估计、表型提取和样本对齐。可通过浏览器或命令行使用，无需 Claude Code。
 
 **版本与变更**：[VERSION](VERSION) · [CHANGELOG](CHANGELOG.md)
 
@@ -101,6 +101,8 @@ command -v gemma gcta64
 准备过滤后的 VCF，或已有的 PLINK `.bed/.bim/.fam` 文件前缀，以及含样本 ID 的表型表。有协变量时一起提供，确认样本 ID 与基因型文件一致。安装分组会准备 PLINK、R 关联与作图包，以及 GEMMA、GCTA 和 LD 分析工具。独立工具安装在 `~/.local/bin`；如果 Agent 从另一个终端启动，给那个终端也设置 `PATH`。
 
 在 Agent 中调用 `gwas-pipeline`，给出基因型、表型和可选协变量路径，请它先检查样本对齐并生成阶段脚本。
+
+质控和亲缘/PCA 后会运行 [SNP 遗传力筛查](skills/gwas-heritability/SKILL.md)。默认 95% 区间上限低于 `0.10` 的性状跳过关联，阈值可通过 `--heritability-threshold` 调整。猪数据用 `--autosome-count 18`。
 
 ### 表型提取：从已登记的样本图片开始
 

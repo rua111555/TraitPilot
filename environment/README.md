@@ -35,7 +35,7 @@ bash environment/install.sh --cpu      # 无 GPU：torch 装 CPU 版
 | **A. Agent 本体** | Python ≥3.10（实测 3.12）+ `requests` / `PyYAML` / `flask`，装在 conda 环境 `Agent` + 一个 LLM API 凭证 | **必需** |
 | **B. 平台** | Linux/POSIX：`/bin/bash`、`nohup`、`curl`、`pgrep/pkill`；`sqlite3` 带 FTS5（仅检索/记忆用） | **必需** |
 | **C. WGS 工具链** | conda 环境 **`Agent`**：bwa · samtools · bcftools · htslib(tabix) · gatk4 · fastp · plink · numactl · openjdk（+ 本体三件套） | 跑 WGS 管线时必需 |
-| **D. GWAS 工具链** | conda 环境 **`r-gwas`**（R 4.3 + rMVP/CMplot/pheatmap/reshape2/bigmemory…）+ 独立二进制 gemma / gcta64 / LDBlockShow / ShowLDSVG / PopLDdecay + Haploview.jar + perl | 跑 GWAS 管线时必需 |
+| **D. GWAS 工具链** | `Agent` 中的 PLINK、NumPy、SciPy（S1.5 SNP 遗传力），`r-gwas` 中的 R 4.3 和 rMVP/CMplot 等，以及 gemma / gcta64 / LDBlockShow 等独立工具 | 跑 GWAS 管线时按阶段使用 |
 | **E. 表型提取** | conda 环境 **`Phenotype`**：torch/transformers/numpy/pandas/opencv/scipy/pillow… + HF 缓存 + 模型权重 | 跑 phenotype-extract 时必需 |
 | **F. 数据** | `pipeline.db`、参考基因组 `ref.fa/.fai/.dict`、FASTQ、表型图片、known-sites VCF | 跑真实数据时必需 |
 | **G. GPU 加速（可选）** | NVIDIA 驱动 ≥545 + docker + nvidia-container-toolkit + `clara-parabricks` NGC 镜像 | **可选**，缺了自动回退 CPU |
@@ -136,7 +136,7 @@ conda env create -f environment/r-gwas.yml      # R 4.3.3 + rMVP/CMplot/pheatmap
 | `CMplot`、`pheatmap`、`reshape2` | S1 热图 / S4 曼哈顿·QQ 图 | 必需 |
 | `gxx_linux-64`（C++ 工具链） | 编译 rMVP 的 Rcpp 依赖 | 必需。**本机 r-gwas 未装 g++**，装包会报 `GLIBCXX`/C++14 |
 | `gemma` | S2 LMM 关联 | 必需（独立二进制，不在 conda） |
-| `gcta64` | S1 GRM/PCA | 可选（可用 GEMMA `-gk 2` + plink `--pca` 替代） |
+| `gcta64` | S1 GRM/PCA | 可选（PLINK 可提供 PCA，S1.5 可用 PLINK 生成 GRM） |
 | `vcftools` | VCF→PLINK | 可选（用 plink 替代） |
 | `LDBlockShow` / `ShowLDSVG` | S5 区域 LD block | 必需（源码编译安装到 `~/.local/bin`，`command -v` 探测） |
 | `Haploview.4.2.jar`（需 Java） | S5 单倍型 Block | 必需（`install.sh` 下载到 `~/.local/bin/Haploview.4.2.jar`，`java -jar` 运行） |

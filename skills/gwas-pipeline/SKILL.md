@@ -2,7 +2,7 @@
 name: gwas-pipeline
 description: >
   全基因组关联分析（GWAS）标准流程编排层。串联 VCF 格式转换 → 质控过滤 → 亲缘矩阵/PCA →
-  GEMMA LMM → rMVP 多方法关联 → 结果可视化 → 区域 LD block 与候选基因 等模块化子 skill。
+  SNP 遗传力筛查 → GEMMA LMM / rMVP 多方法关联 → 结果可视化 → 区域 LD block 与候选基因。
   本 skill 是编排层，负责解析输入、生成各阶段脚本、逐阶段用户审批、后台执行与自动推进。
   每个分析阶段委托给对应的子 skill（见下文一览），子 skill 负责实现细节与错误预防。
   当用户提到 GWAS、全基因组关联分析、关联分析、曼哈顿图、QQ图、GEMMA、gemma、MVP、rMVP、
@@ -29,6 +29,7 @@ allowed-tools:
 | **S0.2** | `gwas-pheno-align` | **表型 ↔ 基因型样本对齐**：分档匹配、差异落盘、三种下游格式、**强制用户确认** |
 | S0.5 | `gwas-qc-filter` | 缺失率/MAF/HWE 检查与过滤（`-geno -maf -hwe`）；可选全基因组 LD 衰减（PopLDdecay） |
 | S1 | `gwas-kinship-pca` | GCTA GRM → 亲缘热图 + PCA → 群体结构协变量 |
+| **S1.5** | `gwas-heritability` | **按性状估计 SNP 遗传力和 95% 区间，筛查是否进入 GWAS** |
 | S2 | `gwas-gemma` | GEMMA `-gk 2` 亲缘 + `-lmm 4` 全检验关联 |
 | S3 | `gwas-mvp` | rMVP GLM / MLM / FarmCPU 多方法关联 |
 | S4 | `gwas-visualization` | CMplot / MVP.Report 曼哈顿/QQ/密度/圈图 + 显著位点提取 |
@@ -43,7 +44,9 @@ allowed-tools:
   ├── S0.2:  表型 ↔ 基因型对齐（gwas-pheno-align）→ 展示差异 → **用户确认** → keep.txt
   ├── S0.5:  --missing/--freq 检查 → 读懂分布 → 过滤（-geno 0.2 -maf 0.01 -hwe 1e-6）→ 用户审批
   │         └── （可选）PopLDdecay 全基因组 LD 衰减
-  ├── S1:    GCTA --make-grm → R 对称亲缘矩阵 + 热图 → --pca 10 → PC 散点图 → 用户审批
+  ├── S1:    GCTA --make-grm-gz → R 对称亲缘矩阵 + 热图 → --pca 10 → PC 散点图 → 用户审批
+  ├── S1.5:  GRM + 对齐后的表型 → REML 遗传力 → 按性状筛查
+  │         └── 全部性状跳过 → 汇报遗传力结果，结束本轮流程
   ├── S2:    GEMMA -gk 2 亲缘 + -k/-c -lmm 4 关联 → 用户审批
   ├── S3:    rMVP MVP.Data + MVP()（GLM/MLM/FarmCPU）→ 用户审批
   ├── S4:    曼哈顿/QQ/密度/圈图 + 显著位点与区域基因型提取 → 用户审批
@@ -54,10 +57,11 @@ allowed-tools:
 1. 每阶段脚本**必须先生成 → 用户审批 → 才能执行**（不可自动执行）
 1.5 **S0.2 对齐之后必须由用户确认**才允许进入 S0.5：用户没明确答复、或说"再改改"时，不得调用 `approve`；对齐产物被改动后旧审批自动失效（哈希校验）
 2. **逐阶段串行**，一次只跑一个阶段；GEMMA 与 MVP 可二选一或都跑
-3. 每阶段必须消费上一阶段的输出：S0→ped/map；S0.5→过滤 bfile；S1→GRM+PC；S2/S3→关联结果；S4→显著位点；S5→区域基因型
+3. 每阶段消费上游输出。S1.5 用质控后 bfile、已对齐表型和 S1 的常染色体 GRM。S1 只产出 PCA 时，S1.5 用 PLINK 建 GRM。
 4. 表型 `--pheno` / 协变量 `--covar` 由用户提供（如 `phenotype-extract` 产出的 IMF 表型文件）
 5. **`.done` + 可采信的 `.verify` 报告**才算完成（见 §2.6），不以 Harness 通知为准
 6. 每阶段结束后自动推进下一阶段（无需用户主动询问）
+7. **S2/S3 前必须通过 S1.5**。生成关联脚本前查看 `--heritability-status`。若 `skip_gwas=true`，汇报各性状的样本数、遗传力和区间，结束本轮流程；跳过后续可视化及 LD 分析。否则只为 `eligible_traits` 生成关联脚本。GEMMA 每次传一个准确性状名，rMVP 可使用仅含获准性状的整表。两种脚本开工时都要用 `--association-input` 获取可用表型路径。
 
 ## 参数
 
@@ -69,6 +73,9 @@ allowed-tools:
 | `--pheno` | 表型文件（FID IID 值…或列式） | 用 fam 第 6 列 |
 | `--covar` | 协变量文件（FID IID 性别等） | 无 |
 | `--filter` | 覆盖默认过滤：`"genos=M maf=M hwe=M"` | `0.2 0.01 1e-6` |
+| `--heritability-threshold` | 95% 区间上限低于此值时跳过该性状。`0` 保留估计并关闭自动跳过 | `0.10` |
+| `--heritability-pcs` | 遗传力模型纳入 S1 的前几个主成分 | `0` |
+| `--autosome-count` | S1 和 S1.5 的常染色体数。猪设 `18` | `22` |
 | `--chr` | 候选区域染色体（触发 S4 区域提取 / S5 LD block） | 全基因组 |
 | `--region` | 候选区域 `START:END`（配合 `--chr`） | — |
 | `--gemma/--skip-gemma` | 是否跑 S2 GEMMA | 跑 |
@@ -104,7 +111,7 @@ nohup bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
 2. `.failed` 存在 → **停止推进**，读失败原因如实告知用户（修复后重新审批该阶段）
 3. `.pid` 进程仍存活 → 判定「运行中」，**即使 `.done` 也在**（那是上一轮留下的陈旧标记）
 4. `.done` 存在 → **先过硬门禁**：`.verify/<stage>.json` 必须存在、可解析、`stage` 匹配、
-   `pass=true`、`checks` 非空；过了才极简汇报并进入下一阶段
+   `pass=true`、`checks` 非空。S1.5 完成后还要读 `--heritability-status` 的性状判定，再决定进入关联或结束流程。
 5. `.done` 存在但报告不可采信 → **不算完成、不推进**：先判断该阶段到底跑没跑过
    （跑过就重跑门禁；旧版本脚本/手工标记就删掉 `.done` 重跑该阶段）
 6. 都不存在 → 还在跑，结束本轮，等用户下次询问
@@ -121,13 +128,14 @@ nohup bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
 **校验器**：`skills/gwas-pipeline/scripts/gwas_verify.py`（`--stage` 取脚本名去 `.sh`），
 与 WGS 门禁**共用** `skills/_shared/verify_core.py` 的 hard/warn 语义与报告格式。
 
-当前已接入判据的阶段（**7 个数据阶段全覆盖**；`.verify` 报告是编排层硬门禁的输入）：
+当前已接入判据的阶段（8 个数据阶段，`.verify` 报告是编排层硬门禁的输入）：
 
 | 阶段 | `--stage` | 核心硬判据 |
 |---|---|---|
 | S0 格式转换 | `00_format_convert` | `.bed` 字节数 == `3 + n_var×⌈n_ind/4⌉`；魔数；`.bim/.fam` 结构；FID/IID 唯一；**样本集 == 输入 VCF** |
 | S0.5 QC 过滤 | `00.5_qc_filter` | 输出 bfile 结构；`0 < out ≤ in`；样本集守恒（除显式 keep/remove）；**过滤后实测值证明参数生效**：`min(MAF) ≥ -maf`、`max(F_MISS) ≤ -geno`、`min(P_HWE) ≥ -hwe` |
 | S1 亲缘/PCA | `01_kinship_pca` | GRM 行数 == 个体数、`.grm.gz` 4 列；对称矩阵方阵且行名 == 样本集；**eigenvec 行数/ID 集合 == 样本集**、eigenval 降序且 PC1 > 0 |
+| S1.5 遗传力 | `01.5_heritability` | 本轮输入和参数一致，方差分量、遗传力、区间和按性状判定一致，获准表型文件可复核 |
 | S2 GEMMA | `02_gemma` | `p_wald` 列存在且**可解析比例 ≥ 90%**；**beta 不得整列 0**（模型没拟合）；结果位点数 ≤ 输入；有 `##` 元信息时与实际行数对账 |
 | S3 rMVP | `03_mvp` | 每个 trait×method 的 CSV 都存在；P 值列可定位（`P.value` 或 `<trait>.<method>`）；P 可解析 ≥ 90%；**三种方法的位点集合一致**；P 不得全等 |
 | S4 可视化 | `04_visualize` | 图**文件头**必须是真图片（PDF/PNG/JPEG）；**显著位点清单必须能由上游结果按阈值重算出来**；区域基因型行数 == 区域位点数 |
@@ -135,7 +143,7 @@ nohup bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
 
 > **回退路径的边界**：S1 在没有 gcta64 时按错误预防 #13 回退到 `plink --pca`，
 > 此时 GRM / 对称矩阵 / 热图**本就不产出**，门禁如实登记「未核对」而不是假装核过；
-> PCA 数值产物仍按 hard 判。
+> PCA 数值产物仍按 hard 判。S1.5 用 PLINK 从质控后 SNP 生成常染色体 GRM。
 
 **`run.params.json` 契约**（编排层在生成 S0 脚本前写入；阶段脚本与校验器都读它）：
 
@@ -149,8 +157,9 @@ nohup bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
 | `filter` | `{"geno":0.2,"maf":0.01,"hwe":1e-6}` 或 `"genos=0.2 maf=0.01 hwe=1e-6"` |
 | `min_snps` / `min_samples` | 规模下限：正整数判 hard，`0` = 显式不做，省略 = 登记 warn |
 | `keep` / `remove` | 显式声明样本筛选时，S0.5 的"样本减少"从 hard 降为 warn |
-| `bfile` | S1/S2/S4/S5 的输入 bfile 前缀（= S0.5 的输出） |
+| `bfile` | S1、S1.5 和后续分析的输入 bfile 前缀（S0.5 输出） |
 | `grm_prefix` / `pca_prefix` | S1 的 GRM / PCA 输出前缀 |
+| `heritability` | 新编排运行一律先写入的对象（默认 `{}`）。将 `--heritability-threshold`、`--heritability-pcs`、`--autosome-count` 对应写为 `threshold`、`pcs`、`autosome_count`；所选性状列名写为 `traits` 数组。完整参数见 `gwas-heritability` |
 | `assoc` | S2 的 GEMMA 结果路径（默认 `{RUN_DIR}/out/<prefix>_GWAS.assoc.txt`） |
 | `trait` / `methods` / `csv_dir` / `map` | S3：表型名、方法列表、CSV 目录（默认 `{RUN_DIR}/out`）、位点表 |
 | `source` / `sig_file` / `sig_thresh` / `images_dir` | S4：上游结果、显著位点清单、阈值（默认 `0.05/n`）、图片目录 |
@@ -174,6 +183,9 @@ nohup bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
 **场景 A — 对话框开着**：阶段完成 → 汇报一行 → 生成下一阶段脚本交审批。
 
 **场景 B — 对话框关闭后恢复**：用户说「推进 GWAS」→ 状态检查：
+
+旧运行若尚未开始关联，补写 `heritability` 参数并完成 S1.5 后再启动 S2/S3。恢复本轮时重新核对
+S1.5 的输入指纹与判定。修改输入或阈值后重新执行 S1.5。
 
 ```bash
 # ⚠️ 空目录防护不可省：`"${RUN_DIR}"/scripts/*.sh` 无匹配时 bash **不展开** glob
@@ -205,7 +217,7 @@ for stage_script in "${RUN_DIR}"/scripts/*.sh; do
         #    而放行，正是本门禁要防的形态）。
         #    其余（将来新增、尚未接入的）阶段 —— 如实报「已完成但**未接入**校验」，
         #    既不放行成"已校验"，也不误拦成"校验未通过"。
-        GATED_STAGES="00_format_convert 00.5_qc_filter 01_kinship_pca 02_gemma 03_mvp 04_visualize 05_ld_block"
+        GATED_STAGES="00_format_convert 00.5_qc_filter 01_kinship_pca 01.5_heritability 02_gemma 03_mvp 04_visualize 05_ld_block"
         case " ${GATED_STAGES} " in
         *" ${stage_name} "*)
             # 四类一律不采信：missing（无报告/不可解析）、stage_mismatch（别的阶段的报告）、
@@ -229,6 +241,17 @@ print("ok")' "${RUN_DIR}/.verify/${stage_name}.json" "${stage_name}" 2>/dev/null
                 echo "   gwas_verify.py --stage ${stage_name} --run-dir \"${RUN_DIR}\""
                 continue
             fi
+            if [ "${stage_name}" = "01.5_heritability" ]; then
+                verifier=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "${RUN_DIR}/run.params.json")
+                if ! status=$(python "${verifier}" --stage 01.5_heritability --run-dir "${RUN_DIR}" --heritability-status); then
+                    echo "⛔ 遗传力判定已失效，重跑 S1.5 后推进"
+                    continue
+                fi
+                echo "${status}"
+                if python -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["skip_gwas"] else 1)' <<< "${status}"; then
+                    echo "✅ 遗传力筛查完成，本轮跳过 GWAS"; break
+                fi
+            fi
             echo "✅ ${stage_name} 已完成（校验通过）" ;;
         *)
             echo "🟡 ${stage_name} 已完成，但该阶段**尚未接入结果校验** ——"
@@ -239,7 +262,7 @@ print("ok")' "${RUN_DIR}/.verify/${stage_name}.json" "${stage_name}" 2>/dev/null
     [ -f "${log_file}" ] && echo "⚠️ ${stage_name} 已中断（进程不在，但无 .done/.failed）" \
                          || echo "⬜ ${stage_name} 未开始"
 done
-# 未完成的 phase 从输出的缺失项推出 → 生成下一阶段脚本
+# 按阶段顺序决定下一脚本。S2/S3 仅在 S1.5 允许关联时生成。
 ```
 
 > 判定顺序：`.failed` → **pid 存活** → `.done`+报告可采信（已完成）→ `.done`+报告不可采信
@@ -262,7 +285,7 @@ done
 ├── .failed/               # 校验未通过 + 失败原因（有它就不该有同名 .done）
 ├── .verify/               # 校验器报告 {stage}.json（编排层硬门禁读它）
 ├── .pid/                  # PID 锁文件
-└── out/                   # 关键产出副本（结果 CSV / 图 / 显著位点）+ 各阶段中间文件
+└── out/                   # heritability/summary.json、关联结果、图、显著位点
 ```
 
 ## 错误预防（生成每个脚本前检查）

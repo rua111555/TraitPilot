@@ -21,6 +21,9 @@ allowed-tools:
 
 **由编排 skill 调用**（`gwas-pipeline` 的 S3），也可独立使用。
 
+编排模式下，由 `gwas_verify.py --association-input` 提供表型文件。指定一个性状时只跑该性状，
+省略性状时遍历文件内全部获准列。性状名含空格时，R 读取表型使用 `check.names=FALSE`。
+
 ## 输入
 
 | 来源 | 说明 |
@@ -61,7 +64,7 @@ MVP.Data(fileBed = "cohort.3.snp",
 
 ```r
 genotype <- attach.big.matrix("mvp.fm.geno.desc")
-phenotype <- read.table("phe.txt", head = TRUE)        # 第一列个体ID
+phenotype <- read.delim("phe.txt", check.names = FALSE, colClasses = c(Taxa = "character"))
 map <- read.table("mvp.fm.geno.map", head = TRUE)      # SNP CHROM POS
 Kinship <- attach.big.matrix("mvp.fm.kin.desc")
 covar <- read.table("c.txt", head = TRUE)              # 第一列个体ID
@@ -134,11 +137,15 @@ echo $$ > "${PID_FILE}"; trap 'rm -f "${PID_FILE}"' EXIT
 
 # 输入/输出占位（由 gwas-pipeline 生成脚本时替换为实际值）
 PREFIX="..."                  # PLINK 前缀（不带扩展名），与上游阶段一致
-TRAIT="..."                   # 表型名（= 结果 CSV 里的列名前缀，如 IMF）
+TRAIT=""                      # 可指定一个获准性状。编排运行留空时分析所有获准性状
 METHODS="GLM,MLM,FarmCPU"     # 要跑的方法
 MAP_TXT="..."                 # 位点表（rMVP 的 *.geno.map；没有就留空）
 PHE_TXT="..."                 # 表型文件（tab 分隔 + 表头；第一列样本 ID）
 C_TXT="..."                   # 协变量文件（第一列样本 ID）
+
+VERIFIER="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "${RUN_DIR}/run.params.json")"
+PHE_TXT="$(python "${VERIFIER}" --stage 03_mvp --run-dir "${RUN_DIR}" \
+    --association-input --bfile "${PREFIX}" --trait "${TRAIT}" --pheno "${PHE_TXT}")"
 
 # R 脚本：MVP.Data → MVP() 循环；见上文「核心流程」
 Rscript mvp_assoc.R "${PREFIX}" "${PHE_TXT}" "${C_TXT}"
@@ -168,6 +175,7 @@ if ! python "${VERIFIER}" \
         --stage 03_mvp \
         --run-dir "${RUN_DIR}" \
         --trait "${TRAIT}" \
+        --bfile "${PREFIX}" --pheno "${PHE_TXT:-}" \
         --methods "${METHODS}" \
         --csv-dir "${RUN_DIR}/out" \
         --map "${MAP_TXT:-}"; then

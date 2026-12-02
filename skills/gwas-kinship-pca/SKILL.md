@@ -33,26 +33,23 @@ allowed-tools:
 
 | 文件 | 说明 |
 |------|------|
-| `{prefix}.snp.kinship.grm.gz` / `.grm.id` | GCTA 原始 GRM（三列 V1 V2 值） |
+| `{prefix}.snp.kinship.grm.gz` / `.grm.id` | GCTA 原始 GRM（四列，含成对 SNP 计数），供 S1.5 使用 |
 | `{prefix}.snp.kinship.txt` | **全对称亲缘矩阵**（行名/列名=个体 ID） |
 | `heatmap.kinship.pdf` | 亲缘矩阵热图 + 直方图 |
 | `{prefix}.10.pca.eigenvec` / `.eigenval` | 前 10 个主成分 |
 | `PCA.{...}.pdf` | PC1 vs PC2 散点图 |
 
-> GRM 同时是 GEMMA `-k`、rMVP `K=` 的输入（GEMMA/rMVP 各自有独立 GRM 计算，
-> 见对应 skill）。GCTA GRM 主要服务于 PCA 与群体结构展示。
+> S1.5 用常染色体 GRM 估计 SNP 遗传力。GEMMA 和 rMVP 也可使用各自计算的亲缘矩阵。
 
 ## 核心命令
 
 ### 1. 计算 GRM
 
 ```bash
-# 默认算法（等位基因计数，牺牲精度换速度的算法 1：--make-grm-alg 1）
-gcta64 --bfile cohort.3.snp --autosome --make-grm --out cohort.3.snp.kinship
-gcta64 --bfile cohort.3.snp --autosome --make-grm-gz --make-grm-alg 1 --out cohort.3.snp.kinship
+# 默认算法 0 供 S1.5 使用。猪有 18 对常染色体。
+gcta64 --bfile cohort.3.snp --autosome-num 18 --autosome --make-grm-gz --out cohort.3.snp.kinship
 ```
 
-> `--make-grm-weig`（加权 GRM）可替代默认，用于极端不平衡标记群体但更费时。
 > `--autosome` 排除性染色体。
 
 ### 2. R：半矩阵 → 全对称矩阵
@@ -101,7 +98,7 @@ dev.off()
 ### 4. 基于 GRM 的 PCA
 
 ```bash
-gcta64 --grm cohort.3.snp.kinship --pca 10 --out cohort.10.pca
+gcta64 --grm-gz cohort.3.snp.kinship --pca 10 --out cohort.10.pca
 # 产出 cohort.10.pca.eigenvec（Fid ID PC1..PC10）与 .eigenval
 ```
 
@@ -146,23 +143,29 @@ PREFIX="..."                  # 过滤后 PLINK 前缀（S0.5 产物，不带扩
 BFILE="${PREFIX}.wy1.snp"
 KINSHIP_R="..."               # R 脚本：下三角 → 对称矩阵 + 热图（GCTA 路径用）
 PCA_R="..."                   # R 脚本：PCA 散点图（GCTA 路径用）
+AUTOSOMES="$(python -c 'import json,sys; print(json.load(open(sys.argv[1])).get("heritability", {}).get("autosome_count", 22))' "${RUN_DIR}/run.params.json")"
 
 if [ -n "${GCTA}" ]; then
     # ─── GRM ───
-    ${GCTA} --bfile "${BFILE}" --autosome --make-grm --out "${PREFIX}.3.snp.kinship"
+    ${GCTA} --bfile "${BFILE}" --autosome-num "${AUTOSOMES}" --autosome \
+        --make-grm-gz --out "${PREFIX}.3.snp.kinship"
 
     # ─── R：对称矩阵 + 热图 ───
     Rscript "${KINSHIP_R}" "${PREFIX}"
 
     # ─── PCA ───
-    ${GCTA} --grm "${PREFIX}.3.snp.kinship" --pca 10 --out "${PREFIX}.10.pca"
+    ${GCTA} --grm-gz "${PREFIX}.3.snp.kinship" --pca 10 --out "${PREFIX}.10.pca"
     Rscript "${PCA_R}" "${PREFIX}"
 else
     # ⚠️ 错误预防 #13：gcta64 缺失时按文档规定的回退路径跑 plink --pca。
     #    回退**不产出** GRM / 对称亲缘矩阵 / 热图 —— 门禁会如实登记
-    #    「未核对 GRM」「未核对亲缘矩阵」「未核对图」，而不是假装核过。
+    #    「未核对 GRM」「未核对亲缘矩阵」「未核对图」，S1.5 将自行用 PLINK 建 GRM。
     echo "[INFO] 未找到 gcta64 → 回退 plink --pca 10（不产 GRM/亲缘矩阵）" >&2
-    ${PLINK} --bfile "${BFILE}" --pca 10 --out "${PREFIX}.10.pca"
+    PCA_ARGS=(--bfile "${BFILE}" --chr "1-${AUTOSOMES}" --pca 10 --out "${PREFIX}.10.pca")
+    if [ "${AUTOSOMES}" -gt 22 ]; then
+        PCA_ARGS+=(--chr-set "${AUTOSOMES}")
+    fi
+    "${PLINK}" "${PCA_ARGS[@]}"
 fi
 
 # ─── 阶段收尾：先校验，再决定写哪个标记 ───
@@ -215,8 +218,8 @@ echo "[DONE] 01_kinship_pca 校验通过"
 
 | # | 检查项 | 违反后果 |
 |---|--------|---------|
-| 1 | **`--grm` 输入是 GRM 前缀（对应 grm.gz/.id），不是 bfile** | PCA 找不到输入 |
-| 2 | **`--make-grm` 先生成，`--pca` 后运行**（PCA 依赖 GRM） | GRM 目录不存在报错 |
+| 1 | **`--grm-gz` 读取 `.grm.gz` 和 `.grm.id` 的共同前缀** | PCA 找不到输入 |
+| 2 | **先 `--make-grm-gz`，再从 GRM 做 `--pca`** | GRM 目录不存在报错 |
 | 3 | **`.grm.gz` 是下三角**，必须 acast + makeSymm 补对称 | 下游读取 NaN/不完整 |
 | 4 | **`acast(drop = F)`** 保证矩阵方形 | 缺失个体组合导致非方阵报错 |
 | 5 | **`read.table(gzfile(...))`** — gz 直接用 `read.table(".grm.gz")` 报 no lines | 读取失败 |

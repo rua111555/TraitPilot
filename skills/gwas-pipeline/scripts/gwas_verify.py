@@ -54,6 +54,7 @@ import json
 import math
 import os
 import sys
+from pathlib import Path
 
 # 判据容器/进程调用/阶段注册与 WGS 门禁**共用同一份**（skills/_shared/verify_core.py）。
 # ⚠️ sys.path 注入而非相对 import：本脚本被阶段脚本以绝对路径调用，不在任何包内。
@@ -64,6 +65,10 @@ if _SHARED not in sys.path:
     sys.path.insert(0, _SHARED)
 from verify_core import (  # noqa: E402
     Report, have, make_stage_registry, run, tool,
+)
+from heritability_gate import (  # noqa: E402
+    STAGE as HERITABILITY_STAGE, association_input, checked_summary, eligible_traits,
+    load_summary, read_object, sha256, summary_path,
 )
 
 _STAGES, stage = make_stage_registry()
@@ -996,20 +1001,25 @@ def verify_kinship_pca(args, rep):
                 f"声明了亲缘矩阵但文件不存在：{kt} —— 回退路径下属预期，**未核对**对称性")
     else:
         lines = [ln for ln in (_read_lines(kt) or []) if ln.strip()]
-        head = lines[0].split("\t") if "\t" in lines[0] else lines[0].split()
+        # R's write.table(col.names=NA) adds an empty header cell for row IDs.
+        head = lines[0].split()
         n = len(head)
-        body = lines[1:]
-        rep.add("kinship.square", "hard", n == len(body) == ds["n_ind"],
+        body = [line.split() for line in lines[1:]]
+        if body and len(body[0]) == n + 1:
+            rep.add("kinship.row_order", "hard", [row[0] for row in body] == head,
+                    "按行号核对亲缘矩阵的行和列 ID")
+            body = [row[1:] for row in body]
+        square = n == len(body) == ds["n_ind"] and all(len(row) == n for row in body)
+        rep.add("kinship.square", "hard", square,
                 f"{n}×{len(body)}，输入 {ds['n_ind']} 个个体"
-                if n == len(body) == ds["n_ind"] else
+                if square else
                 f"**不是 {ds['n_ind']}×{ds['n_ind']} 方阵**（列名 {n}、数据行 {len(body)}）")
         rep.add("kinship.ids", "hard", set(head) == {i for _, i in ds["samples"]},
                 "行名集合 == 输入样本集" if set(head) == {i for _, i in ds["samples"]} else
                 "**行名集合与输入样本集不一致** —— 个体对不上号")
         # 对称性抽查（全查对 162×162 也就 2.6 万次比较，但大群体用抽样）
         try:
-            mat = [[float(x) for x in ln.split("\t")] if "\t" in ln else
-                   [float(x) for x in ln.split()] for ln in body]
+            mat = [[float(x) for x in row] for row in body]
             pairs = min(n, 200)
             asym = max((abs(mat[i][j] - mat[j][i]) for i in range(pairs)
                         for j in range(pairs)), default=0.0)
@@ -1057,6 +1067,41 @@ def verify_kinship_pca(args, rep):
 
     _check_images(rep, args.images_dir or os.path.join(args.run_dir, "out"),
                   "plots", required=False)
+
+
+# --------------------------------------------------------------------------- #
+# Stage S1.5：遗传力估计
+# --------------------------------------------------------------------------- #
+
+@stage(HERITABILITY_STAGE)
+def verify_heritability(args, rep):
+    run_dir = Path(args.run_dir)
+    try:
+        summary = load_summary(run_dir)
+        allowed = eligible_traits(summary)
+        for trait in allowed:
+            association_input(run_dir, "gemma", summary, trait)
+            if "mvp" in summary["files"]:
+                association_input(run_dir, "mvp", summary, trait)
+        if "mvp" in summary["files"]:
+            association_input(run_dir, "mvp", summary)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        rep.add("heritability.result", "hard", False, str(exc))
+        return
+    estimated = sum(model["decision"] != "unavailable" for model in summary["traits"].values())
+    rep.add("heritability.result", "hard", estimated > 0,
+            f"{estimated}/{len(summary['traits'])} 个性状完成估计，{len(allowed)} 个可进入 GWAS"
+            if estimated else "没有可估计遗传力的性状，请查看各性状的失败原因")
+    for trait, model in summary["traits"].items():
+        decision = model["decision"]
+        if decision == "unavailable":
+            rep.add(f"trait[{trait}]", "warn", False, model["reason"])
+            continue
+        rep.add(f"trait[{trait}]", "warn", decision != "uncertain",
+                f"h²={model['h2']:.4f}，95% CI [{model['ci_low']:.4f}, {model['ci_high']:.4f}]，"
+                f"N={model['n']}，阈值={summary['options']['threshold']:g}，判定={decision}")
+    rep.extras.update({"summary_sha256": sha256(summary_path(run_dir)), "eligible_traits": allowed,
+                       "skip_gwas": not allowed})
 
 
 # --------------------------------------------------------------------------- #
@@ -1178,17 +1223,22 @@ def verify_gemma(args, rep):
 @stage("03_mvp")
 def verify_mvp(args, rep):
     """S3：每个 trait×method 都有结果、P 列对得上、三种方法的位点集合一致。"""
-    trait = args.trait
-    if not trait:
+    traits = getattr(args, "association_traits", None) or ([args.trait] if args.trait else [])
+    if not traits:
         rep.add("trait", "hard", False,
                 "未提供 --trait / run.params.json 的 trait —— 无法定位 {trait}.{method}.csv")
         return
+    for trait in traits:
+        _verify_mvp_trait(args, rep, trait, label_prefix=f"trait[{trait}]." if len(traits) > 1 else "")
+
+
+def _verify_mvp_trait(args, rep, trait, label_prefix):
     methods = [m.strip() for m in str(args.methods or "GLM,MLM,FarmCPU").split(",") if m.strip()]
     csv_dir = args.csv_dir or "."
     snp_sets = {}
     for m in methods:
         path = os.path.join(csv_dir, f"{trait}.{m}.csv")
-        label = f"{m}.csv"
+        label = f"{label_prefix}{m}.csv"
         if not have(path):
             rep.add(f"{label}.exists", "hard", False, f"找不到 {path}")
             continue
@@ -1222,7 +1272,7 @@ def verify_mvp(args, rep):
     if len(snp_sets) >= 2:
         first = next(iter(snp_sets))
         same = all(snp_sets[k] == snp_sets[first] for k in snp_sets)
-        rep.add("methods.snp_set", "hard", same,
+        rep.add(f"{label_prefix}methods.snp_set", "hard", same,
                 f"{len(snp_sets)} 种方法的位点集合一致（{len(snp_sets[first])} 个）" if same else
                 "**不同方法的位点集合不一致** —— 同一个性状应当用同一份基因型，"
                 "集合不同说明某一方法用了别的输入或结果写坏了")
@@ -1365,6 +1415,28 @@ def verify_ld_block(args, rep):
 # main
 # --------------------------------------------------------------------------- #
 
+_ASSOC_FORMATS = {"02_gemma": "gemma", "03_mvp": "mvp"}
+
+
+def _requires_heritability(run_dir, params):
+    if "heritability" in params:
+        return True
+    run_dir = Path(run_dir)
+    # An independently invoked S1.5 also applies its decision to this run.
+    return any((run_dir / folder / f"{HERITABILITY_STAGE}.{ext}").is_file()
+               for folder, ext in (("scripts", "sh"), (".pid", "pid"),
+                                   (".done", "done"), (".failed", "failed")))
+
+
+def _association_preflight(args, params):
+    if not _requires_heritability(args.run_dir, params):
+        return args.pheno, None
+    summary = checked_summary(args.run_dir, args.bfile)
+    fmt = _ASSOC_FORMATS[args.stage]
+    path = association_input(args.run_dir, fmt, summary, args.trait)
+    return str(path), summary
+
+
 def _load_params(run_dir):
     path = os.path.join(run_dir, "run.params.json")
     if not os.path.isfile(path):
@@ -1381,6 +1453,10 @@ def _fill(args, params):
     """CLI 优先，其次 run.params.json；返回 args（原地补值）。"""
     for key in _PARAM_KEYS:
         if key in ("filter", "keep", "remove"):
+            continue
+        if (key == "trait" and args.stage == "03_mvp" and args.trait is not None
+                and _requires_heritability(args.run_dir, params)):
+            # An explicit empty --trait requests all eligible traits in the template.
             continue
         if not getattr(args, key, ""):
             setattr(args, key, params.get(key, ""))
@@ -1441,7 +1517,7 @@ def main():
     ap.add_argument("--assoc", default="", help="S2 的 GEMMA 结果 assoc.txt")
     ap.add_argument("--kinship", default="", help="S2 的 GEMMA 亲缘矩阵 / S1 的对称矩阵")
     ap.add_argument("--pheno", default="", help="表型文件（保留给后续判据）")
-    ap.add_argument("--trait", default="", help="S3/S4 的表型名（用于 {trait}.{method}.csv）")
+    ap.add_argument("--trait", default=None, help="S2/S3/S4 的性状名（S3 可显式留空分析全部获准性状）")
     ap.add_argument("--methods", default="", help="S3 的方法列表，逗号分隔（默认 GLM,MLM,FarmCPU）")
     ap.add_argument("--csv-dir", default="", help="S3 的 CSV 目录（默认当前目录）")
     ap.add_argument("--map", default="", help="S3/S4 的位点表（rMVP 的 .geno.map / PLINK .bim 前缀）")
@@ -1456,9 +1532,34 @@ def main():
     ap.add_argument("--top-site", default="", help="S5 的峰顶位点（须在上游结果中）")
     ap.add_argument("--keep-file", default="",
                     help="S0.5：S0.2 对齐产出的 keep.txt（FID IID）—— 有它时以它为分析集基准")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--association-input", action="store_true",
+                       help="S2/S3 开工前核遗传力门禁并输出可用的表型路径")
+    modes.add_argument("--heritability-status", action="store_true",
+                       help="恢复流程时核对 S1.5 并输出本轮性状判定")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出到 stdout")
     ap.add_argument("--quiet", action="store_true", help="只在失败时输出")
     args = ap.parse_args()
+
+    if args.association_input or args.heritability_status:
+        try:
+            if args.heritability_status:
+                summary = checked_summary(args.run_dir)
+                allowed = eligible_traits(summary)
+                print(json.dumps({"threshold": summary["options"]["threshold"],
+                                  "eligible_traits": allowed, "skip_gwas": not allowed,
+                                  "traits": summary["traits"]}, ensure_ascii=False))
+            else:
+                if args.stage not in _ASSOC_FORMATS:
+                    raise ValueError("--association-input 只适用于 02_gemma 和 03_mvp")
+                params = read_object(Path(args.run_dir) / "run.params.json")
+                _fill(args, params)
+                path, _ = _association_preflight(args, params)
+                print(path)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"GWAS 遗传力门禁：{exc}", file=sys.stderr)
+            return 1
+        return 0
 
     params = _load_params(args.run_dir)
     _fill(args, params)
@@ -1474,7 +1575,17 @@ def main():
                 f"未知阶段 {args.stage!r}；已注册: {sorted(_STAGES)}")
     else:
         try:
-            fn(args, rep)
+            if args.stage in _ASSOC_FORMATS and _requires_heritability(args.run_dir, params):
+                try:
+                    path, summary = _association_preflight(args, params)
+                    if not args.pheno or Path(args.pheno).resolve() != Path(path):
+                        raise ValueError("关联阶段必须使用遗传力门禁返回的表型文件")
+                    args.association_traits = [args.trait] if args.trait else eligible_traits(summary)
+                    rep.add("heritability.gate", "hard", True, f"允许关联：{args.association_traits}")
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    rep.add("heritability.gate", "hard", False, str(exc))
+            if not rep.blocked:
+                fn(args, rep)
         except Exception as e:                                # noqa: BLE001
             # 校验器自己出错 → 判失败而不是假装通过（与 WGS 门禁同一条 fail-closed）
             rep.add("verifier_internal", "hard", False,

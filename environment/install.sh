@@ -33,6 +33,8 @@ AGENT_SPEC=(
   "gatk4=4.3.0.0"      # 变异检测（需 java）
   "fastp=1.1.0"        # FASTQ 质控
   "plink=1.9"          # GWAS 格式转换/质控
+  "numpy>=1.26"        # SNP 遗传力矩阵
+  "scipy>=1.11"        # GWAS S1.5 REML 拟合
   "numactl=2.0.18"     # NUMA 绑定
   "openjdk=11"         # GATK / Haploview 运行环境
 )
@@ -213,6 +215,8 @@ do_agent() {
   # harness 本体（requests/PyYAML/flask）装进 Agent 环境，与管线共用
   local APY="$CONDA/envs/$AGENT_ENV_NAME/bin/python"
   if [ -x "$APY" ]; then
+    "$APY" -c 'import numpy, scipy' 2>/dev/null \
+      || warn "GWAS S1.5 需要 NumPy/SciPy：conda install -n $AGENT_ENV_NAME -c conda-forge numpy scipy"
     step "①b harness 本体 pip 依赖（装进 $AGENT_ENV_NAME 环境）"
     if [ "$DRY" = 1 ]; then echo "  [dry-run] pip install ${HARNESS_PKGS[*]}"; else
       "$APY" -m pip install --quiet "${HARNESS_PKGS[@]}" || die "harness pip 安装失败"

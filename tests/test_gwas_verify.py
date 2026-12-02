@@ -459,8 +459,14 @@ def s1_args(bf, grm, kin, pca, img):
             "--kinship", kin, "--pca-prefix", pca, "--images-dir", img]
 
 
-def test_s1_healthy_passes(tmp_path):
+@pytest.mark.parametrize("write_row_ids", [False, True])
+def test_s1_healthy_passes(tmp_path, write_row_ids):
     bf, grm, kin, pca, img = make_s1_case(tmp_path)
+    if write_row_ids:
+        with open(kin, encoding="utf-8") as handle:
+            header, *rows = handle.read().splitlines()
+        _write(kin, "\t" + header + "\n" + "".join(
+            f"{iid}\t{row}\n" for iid, row in zip(header.split(), rows)))
     rc, out = run_verify(tmp_path, *s1_args(bf, grm, kin, pca, img))
     assert rc == 0, out
     names = {c["name"] for c in report_of(tmp_path, "01_kinship_pca")["checks"]}

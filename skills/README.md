@@ -15,7 +15,7 @@ skills/<name>/scripts/…         # 可选：脚本
 
 ## 本目录内容
 
-19 个技能：`gwas-*`（含 `gwas-pheno-align`）/ `wgs-express-*` / `phenotype-extract`，均为 WGS / GWAS 分析管线。
+20 个技能，覆盖 WGS、GWAS 和表型提取。GWAS 子技能包括表型对齐 `gwas-pheno-align` 和关联前 SNP 遗传力筛查 `gwas-heritability`。
 
 ## 模型权重（未随仓库分发）
 
