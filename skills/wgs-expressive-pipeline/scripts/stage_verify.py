@@ -95,6 +95,7 @@ _SHARED = os.path.join(
     "_shared")
 if _SHARED not in sys.path:
     sys.path.insert(0, _SHARED)
+from genotype_qc import file_id, header_fields, report_quality, scan, scan_timeout  # noqa: E402
 from verify_core import (  # noqa: E402
     Check, Report, have, make_stage_registry, parse_samples, run, tool,
 )
@@ -280,6 +281,8 @@ def check_bam(rep, bam, label, *, min_reads=1, expect_rg=None,
     idx_stale = False
     if check_index and idx:
         rc, out, err = run([sam, "idxstats", bam])
+        if rc == 124:
+            rep.incomplete(f"{label}.idxstats", "samtools idxstats 超时")
         if "older than" in (err or ""):
             idx_stale = True
             rep.add(f"{label}.index_stale", "hard", False,
@@ -361,6 +364,8 @@ def check_bam(rep, bam, label, *, min_reads=1, expect_rg=None,
                                timeout=1800)
         if pr_rc == 0 and pr_out.strip().isdigit():
             primary = int(pr_out.strip())
+        else:
+            rep.incomplete(f"{label}.primary_reads", f"无法核对 primary reads，samtools view rc={pr_rc}")
 
     if body_ok:
         total = body_total
@@ -630,13 +635,54 @@ def check_vcf(rep, vcf, label, *, expect_index=True, expect_gvcf=False,
         rep.need_tool("bcftools", f"读取 {os.path.basename(vcf)} 的记录与样本")
         return None, None
 
-    # 位点数（-H 是流式统计；对 GVCF 可能较慢，给足超时）
-    rc, out, err = run([bcf, "view", "-H", vcf], timeout=900)
-    if rc != 0:
-        rep.add(f"{label}.readable", "hard", False,
-                f"bcftools 无法读取: {err.strip()[:200]}")
+    # A rerun can replace a single file without changing the sample list.
+    def current_files():
+        idx = vcf + (".csi" if os.path.isfile(vcf + ".csi") else ".tbi")
+        return [file_id(vcf)] + ([file_id(idx)] if expect_index and have(idx) else [])
+
+    before = current_files()
+    # Use a bounded stream shared with the GWAS import audit. The index
+    # count must remain independent of the number of records actually read.
+    rc, hdr, err = run([bcf, "view", "-h", vcf])
+    if rc:
+        rep.incomplete(f"{label}.readable", f"bcftools view -h rc={rc} {err[:200]}")
         return None, None
-    n_var = sum(1 for l in out.splitlines() if l.strip())
+    try:
+        smps, tags = header_fields(hdr)
+    except ValueError as exc:
+        rep.add(f"{label}.genotypes", "hard", False, str(exc))
+        return None, None
+    if expect_samples is not None:
+        want, got = set(expect_samples), set(smps)
+        rep.add(f"{label}.samples", "hard", want == got and len(want) == len(expect_samples),
+                f"{len(smps)} 个样本，缺 {sorted(want-got)[:6]}，多 {sorted(got-want)[:6]}")
+    try:
+        stats, first, last = scan(bcf, vcf, smps, tags, gvcf=expect_gvcf,
+                                  final=label in ("snp", "indel"))
+    except (OSError, ValueError) as exc:
+        rep.incomplete(f"{label}.genotypes", f"未完成基因型扫描，{exc}")
+        return None, smps
+    n_var = stats["records"]
+    if expect_gvcf:
+        # GVCF reference blocks have MIN_DP and different GQ semantics.
+        # Do not impose variant-level quality criteria on them.
+        usable = stats["called"]
+        rep.add(f"{label}.genotypes", "hard", usable > 0,
+                f"{usable}/{n_var * len(smps)} 个非缺失基因型")
+    else:
+        report_quality(rep, label, stats, require_quality=True,
+                       final=label in ("snp", "indel"))
+    if label in ("snp", "indel") and n_var:
+        passed = stats["passed"]
+        dots = stats["filter_missing"]
+        rep.add(f"{label}.pass_rate", "hard", passed > 0,
+                f"PASS {passed}/{n_var}（{passed/n_var:.1%}）")
+        if dots:
+            rep.add(f"{label}.filter_applied", "warn", False,
+                    f"{dots}/{n_var} 条 FILTER 为 '.'（未记录判定）")
+        rep.add(f"{label}.pass_ratio", "warn", passed / n_var >= .5,
+                f"保留率 {passed/n_var:.1%}（告警阈值 ≥50%）")
+
     rep.add(f"{label}.variants", "hard", n_var >= min_variants,
             f"{n_var} 条记录" +
             ("" if n_var >= min_variants else "；**空 VCF**（上游失败但脚本照跑）"))
@@ -681,14 +727,13 @@ def check_vcf(rep, vcf, label, *, expect_index=True, expect_gvcf=False,
                     f"{os.path.basename(idx)}（VCF 本身无记录，跳过可用性探测）")
         else:
             # 用全量扫描结果里的第一条记录定位一个**确定有数据**的窗口。
-            first = next((l for l in out.splitlines() if l.strip()), "")
-            parts = first.split("\t")
+            parts = [v.decode() for v in first]
             ref_ok = (len(parts) >= 2 and not parts[0].startswith("#")
                       and parts[1].isdigit())
             if not ref_ok:
                 # 拿不到坐标就无法探测可用性 —— 不能假装判过（纸面具备），
                 # 也不能凭"文件在"就判通过（那正是要修的漏洞）。登记为未判定。
-                rep.add(f"{label}.index", "warn", False,
+                rep.incomplete(f"{label}.index",
                         f"{os.path.basename(idx)} 存在，但**未能做可用性探测**"
                         f"（无法从全量扫描结果里取到首条记录的坐标）—— "
                         f"**未验证索引是否真能按区读取**")
@@ -723,7 +768,7 @@ def check_vcf(rep, vcf, label, *, expect_index=True, expect_gvcf=False,
                 if cov_ok is False:
                     # 用**真实**的末条记录坐标写文案（别用推算的：记录间距未知，
                     # 推算出来的位置可能根本不在数据里，把用户引到错的地方）。
-                    last = [l for l in out.splitlines() if l.strip()][-1].split("\t")
+                    last = [v.decode() for v in last]
                     last_pos = (f"{last[0]}:{last[1]}" if len(last) >= 2
                                 and last[1].isdigit() else "(末条记录)")
                     rep.add(f"{label}.index_coverage", "hard", False,
@@ -736,13 +781,10 @@ def check_vcf(rep, vcf, label, *, expect_index=True, expect_gvcf=False,
                             f"只是拿到空结果。`bcftools index -f` 或 `tabix -f -p vcf` "
                             f"重建即可")
                 elif cov_ok is None:
-                    # 问不到条数（索引读不了 / 版本不支持 -n）——**不据此判**，
-                    # 但也不能静默：下面窗口探测的结果照常登记，这里只留痕。
-                    rep.add(f"{label}.index_coverage", "warn", False,
-                            f"`bcftools index -n` 未能给出索引覆盖条数"
-                            f"（rc={n_idx_rc}；{(n_idx_err or '').strip()[:120]}）—— "
-                            f"**未做「索引覆盖条数是否与文件一致」判定**"
-                            f"（该形态靠下面的按区读取探测兜底）")
+                    rep.incomplete(f"{label}.index_coverage",
+                                   f"无法验证索引覆盖条数，rc={n_idx_rc} {n_idx_err[:160]}")
+                if rc2 == 124:
+                    rep.incomplete(f"{label}.index_probe", "按区读取索引超时")
                 # 下面这条 index 判据的文案必须**按实际情形**选，不能二分：
                 # 「可用性」与「覆盖条数」是两个独立的结论，四种组合都要说实话。
                 if not usable:
@@ -764,84 +806,6 @@ def check_vcf(rep, vcf, label, *, expect_index=True, expect_gvcf=False,
                            f"（可用）；**但覆盖条数不符**——见 index_coverage")
                 rep.add(f"{label}.index", "hard", usable, det)
 
-    # 样本名（bcf -l 更快；退化为解析 #CHROM 行）
-    smps = None
-    if expect_samples is not None:
-        rc, out2, _ = run([bcf, "query", "-l", vcf])
-        if rc == 0:
-            smps = [x for x in out2.strip().split("\n") if x]
-        else:
-            for l in out.splitlines():
-                if l.startswith("#CHROM"):
-                    smps = l.split("\t")[9:]
-                    break
-        if smps is None:
-            rep.add(f"{label}.samples", "warn", False, "无法取得样本列表")
-        else:
-            want = set(expect_samples)
-            got = set(smps)
-            miss, extra = sorted(want - got), sorted(got - want)
-            ok = not miss and not extra
-            rep.add(f"{label}.samples", "hard", ok,
-                    f"{len(smps)} 个样本" +
-                    ("" if ok else f"；缺 {miss[:6]} 多 {extra[:6]}"))
-
-    # 基因型可用性：**最终交付物的真正用途是"拿基因型去做关联分析"**，
-    # 而早期全部判据（variants 计数 / samples 列表 / pass_rate / Ti/Tv）都是对
-    # **记录行**计数，没有一条读第 9-10 列。于是两种坏 VCF 都全绿放行、rc=0：
-    #   (a) 6000 条记录的基因型**全是 `./.`** —— FORMAT 列在、样本列在、
-    #       FILTER 全是 PASS、Ti/Tv 恰好 2.00，报告 `[PASS] snp.pass_rate:
-    #       PASS 6000/6000（100.0%）`，而下游表型侧与位点取交集时拿不到任何基因型
-    #   (b) `bcftools annotate -x FORMAT/GT` 把 GT 整列删掉 —— 记录变成
-    #       `chr1 100 . A G 50 PASS .` 同样 rc=0，而下游 `bcftools query -f '[%GT\n]'`
-    #       直接报 `no such tag defined in the VCF header: FORMAT/GT`
-    # Stage 5 之后没有任何阶段再核，所以这一条必须在这里落地。
-    #
-    # 只在**有样本列**时判（GVCF/joint/filter 都有；无样本列的位点-only VCF 不适用）。
-    if n_var > 0 and smps is None and expect_samples is None:
-        # 没传 expect_samples 就不知道有没有样本列 —— 用头部探测一次（便宜）。
-        rc, outh, _ = run([bcf, "view", "-h", vcf])
-        for l in outh.splitlines():
-            if l.startswith("#CHROM"):
-                smps = l.split("\t")[9:]
-                break
-    if n_var > 0 and smps:
-        rc, hdr, _ = run([bcf, "view", "-h", vcf])
-        has_gt = bool(re.search(r"^##FORMAT=<ID=GT,", hdr, re.M))
-        if not has_gt:
-            rep.add(f"{label}.genotypes", "hard", False,
-                    "**VCF 头部没有 FORMAT/GT 定义** —— 交付物里没有基因型。"
-                    "下游 `bcftools query -f '[%GT\\n]'` 会直接报 "
-                    "`no such tag defined in the VCF header: FORMAT/GT`；"
-                    "关联分析无法进行（GenotypeGVCFs 未跑 / 被 annotate -x 删掉了？）")
-        else:
-            # 统计携带**非缺失基因型**的记录数。`grep -c` 不行（要按记录计数），
-            # 用 bcftools 自己取 GT 列，逐条判"是否全是缺失"。
-            rc, gt_out, gerr = run([bcf, "query", "-f", "[%GT\\n]", vcf], timeout=900)
-            if rc != 0:
-                rep.add(f"{label}.genotypes", "warn", False,
-                        f"无法取基因型列（bcftools query rc={rc}）："
-                        f"{(gerr or '').strip()[:160]}")
-            else:
-                gts = [x for x in gt_out.splitlines() if x.strip()]
-                # 一条记录可能展开成多行（每样本一行）—— 判断"非缺失"只看该行本身。
-                non_missing = sum(1 for g in gts if g.strip().strip(".") != ""
-                                  and not set(g.strip()) <= set("./|"))
-                if non_missing == 0:
-                    rep.add(f"{label}.genotypes", "hard", False,
-                            f"**全部 {len(gts)} 个基因型都是缺失（`./.`）** —— "
-                            f"记录行、样本列、FILTER 都正常，但没有任何一个基因型可用。"
-                            f"这常是 GenotypeGVCFs 输入错误（如把 GVCF 当 VCF 处理）"
-                            f"或样本在分型前被改名导致匹配不上")
-                else:
-                    frac = non_missing / len(gts) if gts else 0.0
-                    rep.add(f"{label}.genotypes", "hard", True,
-                            f"{non_missing}/{len(gts)} 个非缺失基因型（{frac:.1%}）")
-                    if frac < 0.50:
-                        rep.add(f"{label}.genotype_completeness", "warn", False,
-                                f"非缺失基因型仅 {frac:.1%} —— 过半位点无基因型，"
-                                f"关联分析的有效样本量会大幅缩水（查深度/过滤阈值）")
-
     # GVCF 特征：头部必须有 `##ALT=<ID=NON_REF,...>` 声明。
     # ⚠️ 判据要看**头部声明**而非字面 `<NON_REF>`：VCF 头部写的是
     # `##ALT=<ID=NON_REF,Description="...">`（ID 值不带尖括号），而 `<NON_REF>`
@@ -849,8 +813,7 @@ def check_vcf(rep, vcf, label, *, expect_index=True, expect_gvcf=False,
     # 真 GVCF 会被误判为假 GVCF —— 本校验器早期版本正是这么错的，靠真实
     # bcftools 输出才发现（纯 mock 测不出来）。
     if expect_gvcf:
-        rc, out3, _ = run([bcf, "view", "-h", vcf])
-        has_decl = bool(re.search(r"^##ALT=<ID=NON_REF", out3, re.M))
+        has_decl = bool(re.search(r"^##ALT=<ID=NON_REF", hdr, re.M))
         rep.add(f"{label}.gvcf_marker", "hard", has_decl,
                 "头部声明 ##ALT=<ID=NON_REF>（确为 GVCF）" if has_decl else
                 "**头部缺少 ##ALT=<ID=NON_REF> 声明** —— 不是 GVCF，"
@@ -859,6 +822,10 @@ def check_vcf(rep, vcf, label, *, expect_index=True, expect_gvcf=False,
                 "**重跑本阶段不会改变它** —— 产物是内容不合格而非缺失，"
                 "resume 会因它存在而跳过；先清掉 out/ 下该样本的产物再重跑")
 
+    if before != current_files():
+        rep.incomplete(f"{label}.changed", "校验期间 VCF 或索引发生变化，请重新校验")
+    else:
+        rep.verified_vcfs[label] = before
     return n_var, smps
 
 
@@ -1631,6 +1598,7 @@ def verify_hc(args, rep):
     """Stage 3：HaplotypeCaller GVCF。核心判据是「是 GVCF 而非普通 VCF」。"""
     n_ok = 0
     for s in args.samples:
+        start = len(rep.checks)
         g = os.path.join(args.run_dir, "out", f"{s}.g.vcf.gz")
         # ⚠️ 必须把文件名里的样本名与该 GVCF **内部** #CHROM 行的样本列对照。
         #    只按文件名找文件、只数记录条数，会放行"文件叫 s1.g.vcf.gz、里面装的却是
@@ -1656,15 +1624,13 @@ def verify_hc(args, rep):
                     f"与文件名 {s!r} 不符 —— **样本串了**。"
                     f"查 resume 的存在性检查是否跳过了上一个 run 的残留 GVCF、"
                     f"或拷贝/改名步骤错配")
-        if n:
+        if n and not any(c.level == "hard" and not c.passed for c in rep.checks[start:]):
             n_ok += 1
     if args.samples:
         rep.add("gvcf_coverage", "hard", n_ok == len(args.samples),
                 f"{n_ok}/{len(args.samples)} 个样本产出可用 GVCF"
                 + ("" if n_ok == len(args.samples) else
-                   "；Stage 4 需要全部样本的 GVCF。**重跑本阶段不会改变它** —— "
-                   "先清掉 out/ 下该样本的残缺产物（resume 只判存在，产物在就会跳过）"
-                   "再重跑"))
+                   "；请先查明失败样本及原因。检查未完成时重验，确认产物损坏后再隔离并补跑"))
 
 
 @stage("04_joint_genotyping")
@@ -1780,44 +1746,16 @@ def verify_filtering(args, rep):
         if not n or not bcf:
             continue
 
-        # PASS 率 —— 对 SNP 与 INDEL **都要**检查。
-        # 只看 SNP 会漏掉「INDEL 阈值过严导致全被滤掉」这种情况（真实且常见：
-        # INDEL 的 FS/MQRankSum 阈值比 SNP 严得多）。
-        rc, out, _ = run([bcf, "query", "-f", "%FILTER\n", v], timeout=900)
-        if rc == 0:
-            fl = [x for x in out.split("\n") if x]
-            if fl:
-                # ⚠️ `FILTER="."` 是 VCF 的**缺失值**记号，意思是"没有记录过滤判定"——
-                #    正是 VariantFiltration 没跑或表达式没生效的典型症状。把它算作
-                #    PASS 会让整批未过滤的变异看起来"保留率 100%"。实测：把每个位点
-                #    的 FILTER 改写成 "."，报告 `[PASS] pass_rate: PASS 3/3（100.0%）`
-                #    且 rc=0，而下游 GWAS 拿到的是从未按 QD/FS/SOR/MQ 过滤过的位点。
-                npass = sum(1 for x in fl if x == "PASS")
-                n_missing = sum(1 for x in fl if x == ".")
-                rep.add(f"{tag}.pass_rate", "hard", npass > 0,
-                        f"PASS {npass}/{len(fl)}（{npass/len(fl):.1%}）" +
-                        (f"；另有 {n_missing} 条 FILTER 为 '.'（未记录判定）"
-                         if n_missing else "") +
-                        ("" if npass > 0 else
-                         "；**全部位点被过滤掉** —— 阈值过严或上游质量异常"))
-                if n_missing:
-                    # 单独一条 warn 级：诚实地区分"过滤后都留下了"与"压根没过滤"
-                    rep.add(f"{tag}.filter_applied", "warn", False,
-                            f"{n_missing}/{len(fl)} 条位点的 FILTER 是 '.'（缺失值）——"
-                            f"VariantFiltration 可能没跑，或表达式未生效；"
-                            f"这些位点未经过 QD/FS/SOR/MQ 过滤")
-                rep.add(f"{tag}.pass_ratio", "warn", npass / len(fl) >= 0.5,
-                        f"保留率 {npass/len(fl):.1%}（告警阈值 ≥50%）" +
-                        ("" if npass / len(fl) >= 0.5 else
-                         "；保留率偏低，先看过滤前的指标分布再定阈值"))
-
         if tag == "snp":
             # Ti/Tv：WGS SNP 应约 2.0-2.1；偏离说明过度过滤或混入假阳性。
             # ⚠️ bcftools stats 的 TSTV 行格式是：
             #     TSTV <id> <ts_count> <tv_count> <ts/tv_ratio> <ts_alt> <tv_alt> <ratio_alt>
             #     第 5 个字段才是比值。早期版本误取第 4 个（=tv 计数，如 20 → 报成 20.00），
             #     靠真实 bcftools 输出才发现。
-            rc, out, _ = run([bcf, "stats", v], timeout=600)
+            rc, out, err = run([bcf, "stats", v], timeout=scan_timeout())
+            if rc:
+                rep.incomplete("snp.titv", f"bcftools stats rc={rc} {err[:160]}")
+                continue
             m = re.search(r"^TSTV\t\S+\t(\d+)\t(\d+)\t([\d.]+)", out, re.M)
             if m:
                 ts, tv, titv = int(m.group(1)), int(m.group(2)), float(m.group(3))
@@ -1827,7 +1765,7 @@ def verify_filtering(args, rep):
                         ("" if 1.8 <= titv <= 2.3 else
                          "；偏离提示过度过滤或质量异常"))
             else:
-                rep.add("snp.titv", "warn", False, "bcftools stats 未给出 TSTV 行")
+                rep.incomplete("snp.titv", "bcftools stats 未给出 TSTV 行")
 
 
 # ============================ 主流程 ============================
@@ -1856,6 +1794,19 @@ def main():
 
     args.samples = parse_samples(args.samples)
     rep = Report(args.stage, args.run_dir)
+    if args.stage in ("03_haplotypecaller", "04_joint_genotyping", "05_filtering"):
+        params_file = os.path.join(args.run_dir, "run.params.json")
+        if os.path.isfile(params_file):
+            try:
+                with open(params_file, encoding="utf-8") as f:
+                    expected = json.load(f).get("sample_names")
+                if expected is not None and (not isinstance(expected, list)
+                        or not expected or sorted(expected) != sorted(args.samples)
+                        or len(set(expected)) != len(expected)):
+                    rep.add("samples.cohort", "hard", False,
+                            "校验名单与 run.params.json 全队列不一致，禁止用分片报告代替全量校验")
+            except (ValueError, TypeError, AttributeError, OSError) as exc:
+                rep.incomplete("samples.cohort", str(exc))
 
     # 空样本名单 = 整套样本守恒判据从未运行。这是 fail-open 的旁路，必须堵死：
     # 各阶段的循环都写成 `for s in args.samples`，名单为空时循环零次、且
@@ -1884,13 +1835,13 @@ def main():
     if fn is None:
         rep.add("stage_known", "hard", False,
                 f"未知阶段 {args.stage!r}；已注册: {sorted(_STAGES)}")
-    else:
+    elif not any(c.name == "samples.cohort" for c in rep.hard_failures):
         try:
             fn(args, rep)
         except Exception as e:                                # noqa: BLE001
             # 校验器自身出错 → 判失败而不是假装通过（fail-closed，
             # 与"校验没跑"区分开：这种失败会明确写出原因）
-            rep.add("verifier_internal", "hard", False,
+            rep.incomplete("verifier_internal",
                     f"校验器内部异常（该阶段结果**未经校验**，不放行）: {e!r}")
 
     # 落盘机器可读结果。
@@ -1898,9 +1849,12 @@ def main():
     # 它还是**下一阶段做 reads 守恒比较的输入**（`--prev-reads-file`）。报告缺失时
     # 下游的守恒检查会静默失效（"声称存在、从不生效"）。缺了机制的一环即不放行。
     vdir = os.path.join(args.run_dir, ".verify")
+    # A one-sample debug invocation cannot replace a full-cohort verdict.
+    partial = any(c.name == "samples.cohort" for c in rep.hard_failures)
+    filename = args.stage + (".partial.json" if partial else ".json")
     try:
         os.makedirs(vdir, exist_ok=True)
-        with open(os.path.join(vdir, f"{args.stage}.json"), "w",
+        with open(os.path.join(vdir, filename), "w",
                   encoding="utf-8") as f:
             json.dump(rep.as_dict(), f, ensure_ascii=False, indent=2)
     except Exception as e:                                    # noqa: BLE001
@@ -1908,6 +1862,7 @@ def main():
                 f"校验报告无法写入 {vdir}: {e} —— 下一阶段的 reads 守恒检查"
                 f"依赖它，缺了就不该放行（检查 RUN_DIR 的写权限）")
 
+    rep.notify_learning()
     if args.json:
         print(json.dumps(rep.as_dict(), ensure_ascii=False, indent=2))
     elif not (args.quiet and not rep.blocked):

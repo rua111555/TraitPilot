@@ -6,6 +6,16 @@ TraitPilot 将自然语言指令转成可审阅的分析步骤、脚本和工具
 
 **文档**：[完整使用指南](docs/usage.md) · [分析环境与数据配置](environment/README.md)
 
+## v0.9.0 更新
+
+| 优先级 | 本版修复 | 使用时会看到什么 |
+| --- | --- | --- |
+| P0 · 分型质量与阶段校验 | WGS 联合分型和过滤阶段核对样本、分型深度与质量、VCF 索引。WGS 过滤与 GWAS 转换按样本将零测序深度（`DP=0`）的分型设为缺失，GWAS 再用原始 VCF 核对转换后的 PLINK 文件。 | 核验超时、部分样本结果或已过期的产物会阻止流程推进。断点续跑会核对本轮的 `.verify` 报告和输入文件。 |
+| P1 · GWAS 诊断与结果 | 质控报告记录过滤前后的 Hardy–Weinberg 平衡（HWE）、缺失率和杂合度，表型对齐提示极值，亲缘分析列出近亲样本。显著位点按性状汇总全部已运行模型，候选基因用同一参考组装的 GFF3 注释。 | 可以看到哪些异常需要人工复核、每个位点在哪些模型中显著，以及哪些基因与候选窗口相交。缺少 GFF3 时报告注释未执行。 |
+| P2 · 分析方案与错误学习 | 独立科研分析和论文复现分别建立运行目录。关联阶段按方案核对实际样本、固定效应、主成分、模型与阈值。Agent 将可识别的 WGS/GWAS 校验失败、复核提醒和同阶段复核结果写入项目经验库。 | 开跑前可查看方案差异，论文样本名单或固定效应记录缺失时报告为「部分对照」。相关技能会提示以往问题，`/lessons` 可查看记录。 |
+
+旧项目升级后，先激活启动 Web 所用的 Python 环境并运行 `python -m pip install -r requirements.txt`，再重启服务。继续旧的 WGS 或 GWAS 任务时，先核验已有文件。缺少新版校验证据时，从最早需要重新核验的阶段恢复。[完整更新日志](CHANGELOG.md)
+
 ## 快速开始：启动 Agent
 
 以下命令适用于 **Linux + Bash + Python 3.10 或更高版本**。Windows 用户可在 WSL2 的 Linux 环境中按此流程尝试，原生 Windows 的完整分析流程未验证。仅启动 Agent 不需要安装 Conda 或分析工具链；对话需要能访问兼容 **Anthropic Messages API** 的模型服务，并拥有可用的 API 凭证。
@@ -21,9 +31,17 @@ python -m pip install -r requirements.txt
 cp config.json.example config.json
 ```
 
-**2. 配置模型服务**
+**2. 配置模型服务和数据目录**
 
-编辑 `config.json`，将 `api_key` 填为自己的凭证，`base_url` 和 `model` 填为服务商提供的地址和模型 ID。也可以通过 `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）及 `ANTHROPIC_BASE_URL` 提供凭证和地址，环境变量会覆盖配置文件中的对应值。更多选项见[配置模板](config.json.example)。
+编辑 `config.json`，将 `api_key` 填为自己的凭证，`base_url` 和 `model` 填为服务商提供的地址和模型 ID。也可以通过 `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）及 `ANTHROPIC_BASE_URL` 提供凭证和地址，环境变量会覆盖配置文件中的对应值。
+
+如果分析输入或结果在项目工作目录之外，在启动前把它们所在目录的绝对路径加入 `config.json` 顶层的 `permission_roots`。旧配置里若缺少这个键，和 `model` 放在同一级即可。把下例中的目录换成你机器上的目录。
+
+```json
+"permission_roots": ["/data/pig/genotypes", "/data/pig/results"]
+```
+
+仅试用对话或处理工作目录内的数据时可以留空。本会话生成的后台脚本和日志可直接读取。更多选项见[配置模板](config.json.example)。
 
 **3. 启动 Web 服务**
 
@@ -39,7 +57,7 @@ python run_web.py
 
 Web 和命令行默认开启检索（`Search` / `RepoMap`）、任务清单、项目记忆、上下文摘要、会话保存与恢复、只读工具并行、循环保护、重复执行防护、超长输出落盘、工具追踪、提示缓存和错误学习。Web 的后台任务默认支持继续对话；任务完成后会回传结果，并提示下一步。用 `/lessons` 查看当前项目积累的错误经验。
 
-文件工具默认限制访问路径，`Write` 和 `Edit` 默认需要确认。分析数据在仓库之外时，将可信的数据目录加入 `config.json` 的 `permission_roots`（下节有示例）。安装后可以在 `config.json` 将任一功能开关设为 `false`；**升级已有项目时保留原配置和凭证，把想启用的旧 `false` 改为 `true`，或删除对应键以采用新默认值**。修改后重启 Web 或重新启动 CLI。会话、长输出和工具追踪的文件写在 `~/.skill-agent/` 下；项目记忆、索引和错误经验保存在项目内的 `.skill-agent/`。
+文件工具默认限制访问路径，`Write` 和 `Edit` 默认需要确认。分析数据在仓库之外时，将可信的数据目录加入 `config.json` 的 `permission_roots`。安装后可以在 `config.json` 将任一功能开关设为 `false`；**升级已有项目时保留原配置和凭证，把想启用的旧 `false` 改为 `true`，或删除对应键以采用新默认值**。修改后重启 Web 或重新启动 CLI。会话、长输出和工具追踪的文件写在 `~/.skill-agent/` 下；项目记忆、索引和错误经验保存在项目内的 `.skill-agent/`。
 
 默认用 `host` 执行分析命令，便于直接调用本机的 Conda 环境。Docker 沙箱、额外插件和备用模型需要配置相应的环境、目录或模型 ID。模型端点如果明确拒绝提示缓存字段，Agent 会去掉该字段重试；缺少 SQLite FTS5 时，检索不可用。
 
@@ -79,6 +97,7 @@ export PATH="$HOME/.local/bin:$PATH"         # GWAS 独立程序的安装位置
 bash environment/install.sh --only agent
 conda run -n Agent samtools --version
 conda run -n Agent bcftools --version
+conda run -n Agent bcftools plugin -l  # 确认可加载 setGT 和 fill-tags
 conda run -n Agent python skills/wgs-expressive-pipeline/scripts/db_query.py --action query-ref
 ```
 
@@ -100,7 +119,9 @@ command -v gemma gcta64
 
 准备过滤后的 VCF，或已有的 PLINK `.bed/.bim/.fam` 文件前缀，以及含样本 ID 的表型表。有协变量时一起提供，确认样本 ID 与基因型文件一致。安装分组会准备 PLINK、R 关联与作图包，以及 GEMMA、GCTA 和 LD 分析工具。独立工具安装在 `~/.local/bin`；如果 Agent 从另一个终端启动，给那个终端也设置 `PATH`。
 
-在 Agent 中调用 `gwas-pipeline`，给出基因型、表型和可选协变量路径，请它先检查样本对齐并生成阶段脚本。
+在 Agent 中调用 `gwas-pipeline`，给出基因型、表型和可选协变量路径，请它先检查样本对齐。独立分析应先说明纳入条件和模型。若要复现论文，再提供论文来源、样本名单、协变量和原分析设定。关联分析采用的主成分数单独指定，遗传力阶段的 `--heritability-pcs` 只控制遗传力模型。两类方案的配置示例见 [GWAS 使用指南](skills/gwas-pipeline/usage-guide.md#分析方案)。
+
+VCF 输入须保留原始的分型和质量信息，才能核对零深度分型。直接使用外部 PLINK 文件时，报告会注明原始测序深度不可核实。若要在候选区域定位基因，请提供与变异坐标一致的 GFF3。
 
 质控和亲缘/PCA 后会运行 [SNP 遗传力筛查](skills/gwas-heritability/SKILL.md)。默认 95% 区间上限低于 `0.10` 的性状跳过关联，阈值可通过 `--heritability-threshold` 调整。猪数据用 `--autosome-count 18`。
 
@@ -162,7 +183,7 @@ python run.py chat -p "列出 phenotype-extract 提供哪些表型"
 - **后台任务**：以后台模式提交的任务启动后，用户可以继续对话；任务结束且会话空闲时，Web 服务会主动发起一轮结果汇报。
 - **导出对话**：一键把消息与工具卡片导出为 Markdown 文件下载。
 - **命令审批弹窗**：`权限=危险命令询问`（默认，危险命令才弹）或 `每条命令询问`（==CLI 的
-  ask）；点「允许/拒绝」回复 `/api/confirm`，未答复即断开连接会自动拒绝并终止任务。
+  ask）；点「允许/拒绝」回复 `/api/confirm`。确认请求没有倒计时，断开后可回到原会话处理；也可点「停止」取消本轮。
 - **远程访问**：服务默认只监听 `127.0.0.1`。若 Agent 在远程服务器运行，在自己的电脑上执行
   `ssh -L 8787:127.0.0.1:8787 <server>`，再用本机浏览器打开 <http://127.0.0.1:8787>。
 - 其他参数：`--port` `--model` `--permission` `--project` `--cwd` `--skills-dir` `--config`。
@@ -295,7 +316,7 @@ agent/                        # 本目录即仓库根，也是「项目根」（
 ├── run_web.py              # Web 入口：python3 run_web.py → http://127.0.0.1:8787
 ├── config.json.example     # 配置模板（复制为 config.json 填 api_key）
 ├── skills/                 # 自带技能库（19 个；模型权重 .pth 已 gitignore）
-├── requirements.txt        # Agent 本体的 Python 依赖：requests / PyYAML / Flask
+├── requirements.txt        # Agent 本体的 Python 依赖：HTTPX / PyYAML / Flask
 ├── environment/            # 完整部署环境：README.md（清单/指引）+ check_env.sh（自检）+ Agent.yml/r-gwas.yml
 ├── skill_agent/
 │   ├── config.py           # 配置：环境变量 → config.json → 默认值（不依赖 Claude Code）

@@ -10,7 +10,7 @@ import json
 import time
 from pathlib import Path
 
-from .client import AnthropicClient, APIError
+from .client import AnthropicClient, APIError, RequestCancelled
 from .config import Config
 from .skills import SkillRegistry
 from .stops import StopAction, classify, make_truncation_result, text_of
@@ -19,6 +19,7 @@ from .tokens import messages_tokens
 
 MAX_TURNS = 60
 BG_SKIPPED = "后台任务已启动，本轮后续工具未执行。"
+CANCELLED_REPLY = "（本轮已停止）"
 COMPACT_MIN_MESSAGES = 40
 COMPACT_MAX_CHARS = 600_000
 # 真实上下文用量达到该比例即压缩（优先于字符/条数判据）。
@@ -145,6 +146,8 @@ class Agent:
 
     def learned_errors(self) -> str:
         learning = getattr(self.tools, "learning", None)
+        if learning and isinstance(self.tools, ToolSet):
+            self.tools.collect_background_learning()
         return learning.describe() if learning else "本项目已关闭错误学习。"
 
     def restore(self, messages: list[dict]) -> int:
@@ -155,11 +158,12 @@ class Agent:
         return len(self.history)
 
     def answer(self, user_text: str, on_delta=None, on_thinking=None) -> str:
+        """执行一个用户请求（可能多轮工具调用），返回最终文本。"""
         # 兼容测试/第三方注入的假 ToolSet：没有 begin_turn 也不影响主流程
         _begin = getattr(self.tools, "begin_turn", None)
         if callable(_begin):
             _begin()
-        """执行一个用户请求（可能多轮工具调用），返回最终文本。"""
+        self.client.cancel_event = self.cancel_event
         self._usage = _new_usage(self.cfg.model)   # 每轮用户请求重置用量累计
         self._last_stop = None
         # M11：幂等去重按「一次用户请求」为界（run 级），跨请求不残留
@@ -169,6 +173,7 @@ class Agent:
         self.history.append({"role": "user", "content": user_text})
         self._persist({"role": "user", "content": user_text})
         try:
+            self._check_cancelled()
             if user_text.strip() == "/lessons":
                 final = self.learned_errors()
                 self.record_reply(final)
@@ -176,8 +181,18 @@ class Agent:
                     on_delta(final)
                 return final
             return self._run(on_delta=on_delta, on_thinking=on_thinking)
+        except RequestCancelled:
+            self.record_reply(CANCELLED_REPLY)
+            return CANCELLED_REPLY
         finally:
             self._active_skills.clear()   # 新的一轮用户请求，白名单复位
+
+    def _is_cancelled(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
+
+    def _check_cancelled(self) -> None:
+        if self._is_cancelled():
+            raise RequestCancelled()
 
     def _run(self, on_delta=None, on_thinking=None) -> str:
         budget = self._init_budget()
@@ -191,6 +206,7 @@ class Agent:
         # 也把步数递增放在顶部，这样体内所有 `continue` 都不必各自维护计数。
         step = 0
         while True:
+            self._check_cancelled()
             if step >= budget["next_cap"]:
                 # 轮次用尽：**先看上下文还有没有余量**再决定停不停。
                 #
@@ -212,8 +228,6 @@ class Agent:
                              if budget["extensions"] else "")
                     return f"（达到最大工具轮次 {budget['next_cap']}，已停止{extra}）"
             step += 1
-            if self.cancel_event is not None and self.cancel_event.is_set():
-                return "（任务已取消）"
             # M1b：发请求前的预算熔断（绝不在工具执行中途硬切）
             stop = self._budget_gate(budget, step)
             if stop:
@@ -227,7 +241,8 @@ class Agent:
             if learning:
                 system += ("\n脚本出错时先查证根因，再修改。已获准验证改动时，以相同命令运行，"
                            "在 Bash.repair_summary 中简述实际修改（不含用户数据或凭证）。"
-                           "不要为了积累经验而重跑任务。")
+                           "不要为了积累经验而重跑任务。阶段校验失败时按本轮证据修正脚本并按原审批规则重验；"
+                           "需复核的统计告警不等于操作失败，不能为消除告警自行删样、补造协变量或改变阈值。")
             if prevention:
                 system += ("\n本项目曾发生的错误；编写或运行相关脚本时参考。修订已有脚本前，"
                            "先用 Read 核对当前源码和该文件的历史修复说明：\n" + prevention)
@@ -243,6 +258,7 @@ class Agent:
             if self._compacted:
                 system += "\n\n（注：较早的对话内容已因长度被压缩为前情摘要，请基于当前可见内容继续。）"
 
+            self._check_cancelled()
             t0 = time.monotonic()
             try:
                 blocks, stop_reason, out_tokens = self.client.create(
@@ -250,6 +266,7 @@ class Agent:
                     stream=self.cfg.stream, on_delta=on_delta, on_thinking=on_thinking,
                 )
             except APIError as e:
+                self._check_cancelled()
                 # 上下文溢出是 400 → client 判为**不可重试**，会直接终止整轮。
                 # 但这里恰好是最该继续、而不是放弃的地方：历史是本地可裁的，
                 # 裁掉旧内容再发一次就能继续（用户诉求「继续这个对话框」）。
@@ -266,6 +283,7 @@ class Agent:
                     system=system, tools=tools, messages=self.history,
                     stream=self.cfg.stream, on_delta=on_delta, on_thinking=on_thinking,
                 )
+            self._check_cancelled()
             self._record_usage(out_tokens, time.monotonic() - t0)
             # 去伪：忽略空的 thinking 块
             blocks = [b for b in blocks if b.get("type") != "empty"]
@@ -295,6 +313,7 @@ class Agent:
                 msg = {"role": "user", "content": results}
                 self.history.append(msg)
                 self._persist(msg)
+                self._check_cancelled()
                 task_id = getattr(self.tools, "background_handoff", None)
                 if task_id:
                     final = f"后台任务 {task_id} 已启动。你可以继续对话；任务结束后，我会在这里汇报结果和下一步。"
@@ -478,6 +497,8 @@ class Agent:
     def _exec_one(self, b: dict, allow_parallel_skip: bool = False) -> dict:
         name = b.get("name", "")
         aid = b.get("id", "")
+        if self._is_cancelled():
+            return self._tool_result_block(aid, ToolResult("本轮已停止，工具未执行。", True), name)
         args = b.get("input") or {}
         if not isinstance(args, dict):
             args = {}
@@ -680,6 +701,8 @@ class Agent:
             prompt = self.summary_compressor.render_prompt(early, self._prev_summary)
             try:
                 summary = self.summarize(prompt)
+            except RequestCancelled:
+                raise
             except Exception:
                 summary = None
             if summary and summary.strip():

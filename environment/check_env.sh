@@ -102,7 +102,7 @@ if [ -n "$(command -v bash)" ]; then
   c_ok "bash $BASHV（并发池用 kill -0 轮询，不依赖 wait -n / bash ≥4.3）"
 fi
 
-hdr "② Agent 本体 Python 依赖（harness：requests/PyYAML/flask，装在 Agent 环境）"
+hdr "② Agent 本体 Python 依赖（harness：HTTPX/PyYAML/flask，装在 Agent 环境）"
 CONDA="${CONDA_PREFIX_BASE:-}"
 if [ -z "$CONDA" ]; then
   for d in "$HOME/anaconda3" "$HOME/miniconda3" "$HOME/mambaforge" /opt/conda /usr/local/anaconda3; do
@@ -112,7 +112,7 @@ fi
 APY="${AGENT_PYTHON:-$CONDA/envs/Agent/bin/python}"
 if [ -x "$APY" ]; then
   c_ok "harness 解释器：$APY ($("$APY" --version 2>&1))"
-  PY="$APY" py_have requests requests requests
+  PY="$APY" py_have httpx    HTTPX    "httpx[socks]"
   PY="$APY" py_have yaml     PyYAML   PyYAML
   PY="$APY" py_have flask    flask    flask
   if "$APY" -c "import sqlite3;c=sqlite3.connect(':memory:');c.execute('CREATE VIRTUAL TABLE t USING fts5(x)')" >/dev/null 2>&1
@@ -120,7 +120,7 @@ if [ -x "$APY" ]; then
   else c_warn "sqlite3 无 FTS5（--retrieval / --memory 会自停用，不影响其他功能）"; fi
 else
   c_warn "未找到 Agent 环境 python（$APY） | 先 bash environment/install.sh --only agent"
-  c_warn "harness 本体依赖 requests/PyYAML/flask 装在该环境；见 environment/README.md §1.1"
+  c_warn "harness 本体依赖 HTTPX/PyYAML/flask 装在该环境；见 environment/README.md §1.1"
 fi
 
 hdr "③ 配置与技能（跑起来的最小条件）"
@@ -155,7 +155,15 @@ else
   c_ok "conda 环境 Agent → $CONDA/envs/Agent"
   in_env Agent bwa      "bwa（Stage1 比对）"          "conda install -n Agent -c bioconda bwa"
   in_env Agent samtools "samtools（排序/索引）"        "conda install -n Agent -c bioconda samtools"
-  in_env Agent bcftools "bcftools（Ti/Tv 校验）"       "conda install -n Agent -c bioconda bcftools"
+  in_env Agent bcftools "bcftools（分型质量和 Ti/Tv 校验）"       "conda install -n Agent -c bioconda bcftools"
+  plugins=$("$CONDA/envs/Agent/bin/bcftools" plugin -l 2>/dev/null || true)
+  for plugin in setGT fill-tags; do
+    if grep -Fxq "$plugin" <<< "$plugins"; then
+      c_ok "bcftools +$plugin"
+    else
+      c_warn "无法加载 bcftools +$plugin，检查 Agent 环境和 BCFTOOLS_PLUGINS"
+    fi
+  done
   in_env Agent tabix    "tabix（GVCF 索引）"           "conda install -n Agent -c bioconda htslib"
   in_env Agent gatk     "gatk4（MarkDup/BQSR/HC）"     "conda install -n Agent -c bioconda gatk4"
   in_env Agent fastp    "fastp（Stage 0.5 质控，可选）" "conda install -n Agent -c bioconda fastp"
@@ -173,7 +181,7 @@ c_warn "multiqc 不在 Agent 环境（可选） | conda install -n Agent -c bioc
 hdr "⑤ 生信工具链 —— GWAS 独立二进制（不在 conda）"
 have gemma       "GEMMA（LMM 关联，必需）"            "下载 gemma 二进制放到 PATH"
 have gcta64      "gcta64（GRM/PCA，可选①）"           "下载 gcta64 二进制"
-have vcftools    "vcftools（VCF→PLINK，可选②）"       "★本机缺失：用 plink --vcf --make-bed 替代"
+have vcftools    "vcftools（可选辅助工具）"       "格式转换使用 bcftools +setGT 和 PLINK"
 have LDBlockShow "LDBlockShow（区域 LD block）"       "源码 make 安装到 ~/.local/bin（见 references）"
 have ShowLDSVG   "ShowLDSVG（SVG 精排）"              "随 LDBlockShow 源码分发"
 have PopLDdecay  "PopLDdecay（LD 衰减，可选）"        "下载 PopLDdecay 二进制"

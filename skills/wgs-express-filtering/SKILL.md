@@ -2,7 +2,7 @@
 name: wgs-express-filtering
 description: >
   Split joint VCF into SNPs and INDELs, apply variant-level hard filters
-  using GATK SelectVariants and VariantFiltration. Final stage of the WGS
+  using GATK SelectVariants and VariantFiltration, then mask zero-depth genotypes and verify DP/GQ. Final stage of the WGS
   expressive pipeline. Called by the orchestration skill (wgs-express-pipeline)
   during Stage 5.
 allowed-tools:
@@ -37,6 +37,16 @@ allowed-tools:
 - `{RUN_DIR}/out/{prefix}.snp.filter.vcf.gz` — **最终**过滤后 SNP VCF
 - `{RUN_DIR}/out/{prefix}.indel.filter.vcf.gz` — **最终**过滤后 INDEL VCF
 - 对应 `.tbi` 索引文件
+
+## 样本级质量要求
+
+先保留位点过滤结果，再用仓库中的 `skills/_shared/mask_zero_depth.sh wgs` 生成最终文件。
+每个样本的 `FORMAT/DP=0` 必须设为缺失，同一位点有覆盖的其他样本不受影响。
+`INFO/DP` 是位点统计，不能代替样本深度。脚本重算 AC、AN、AF、NS 并创建新的索引。
+依赖 bcftools 的 +setGT 和 +fill-tags。缺插件、命令失败或索引生成失败时写 .failed 并停止，保留输入供排查。
+
+质量报告包含每个样本的低深度、低 GQ 和字段缺失计数。DP 为 1–2 和 GQ 低于 20 只做诊断。
+若有残留零深度有效 GT、必要质量指标无法评估、校验超时或失败，不写 .done，不更新数据库为完成。
 
 ## 过滤条件
 
@@ -99,6 +109,8 @@ gatk SelectVariants --java-options "-Xmx${JAVA_XMX}" \
   -O "${INDEL_RAW}"
 
 # ─── 3. SNP 过滤 ───
+SNP_SITE="${SNP_FILTER%.vcf.gz}.site.vcf.gz"
+INDEL_SITE="${INDEL_FILTER%.vcf.gz}.site.vcf.gz"
 gatk VariantFiltration --java-options "-Xmx${JAVA_XMX}" \
   -R "${REF_FASTA}" \
   -V "${SNP_RAW}" \
@@ -108,7 +120,7 @@ gatk VariantFiltration --java-options "-Xmx${JAVA_XMX}" \
   --filter-expression "MQRankSum < -12.5" --filter-name "MQRankSum-12.5" \
   --filter-expression "ReadPosRankSum < -8.0" --filter-name "ReadPosRankSum-8" \
   --filter-expression "SOR > 3.0" --filter-name "SOR3" \
-  -O "${SNP_FILTER}"
+  -O "${SNP_SITE}"
 
 # ─── 4. INDEL 过滤 ───
 gatk VariantFiltration --java-options "-Xmx${JAVA_XMX}" \
@@ -118,15 +130,17 @@ gatk VariantFiltration --java-options "-Xmx${JAVA_XMX}" \
   --filter-expression "FS > 200.0" --filter-name "FS200" \
   --filter-expression "ReadPosRankSum < -20.0" --filter-name "ReadPosRankSum-20" \
   --filter-expression "SOR > 10.0" --filter-name "SOR10" \
-  -O "${INDEL_FILTER}"
+  -O "${INDEL_SITE}"
 
-# ─── 5. 索引：**不需要**单独做 ───
-# GATK 的 `--create-output-variant-index` 默认即 true，上面两条 VariantFiltration
-# 已各自写出 `${SNP_FILTER}.tbi` / `${INDEL_FILTER}.tbi`（本机实跑复核）。
-# ⚠ 不要再补 `tabix -p vcf ...`：索引已存在时 tabix **退出码 1**
-#   （`[tabix] the index file exists. Please use '-f' to overwrite.`），
-#   而本脚本头部是 `set -euo pipefail` —— 脚本会死在门禁**之前**，
-#   健康的过滤结果既不写 .done 也不写 .failed，编排层误判成"已中断"。
+# ─── 5. 逐样本屏蔽零深度并重建索引 ───
+verifier_path="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "${RUN_DIR}/run.params.json" || true)"
+mask="$(dirname "$verifier_path")/../../_shared/mask_zero_depth.sh"
+if ! bash "$mask" wgs "${SNP_SITE}" "${SNP_FILTER}" ||
+   ! bash "$mask" wgs "${INDEL_SITE}" "${INDEL_FILTER}"; then
+    mkdir -p "${RUN_DIR}/.failed"
+    echo "stage=05_filtering reason=样本级深度处理或索引失败" > "${RUN_DIR}/.failed/05_filtering.failed"
+    exit 1
+fi
 ```
 
 ## 过滤验证
@@ -149,12 +163,12 @@ bcftools stats "${SNP_FILTER}" | grep '^TSTV'
 |---|--------|---------|
 | 1 | **SNP 和 INDEL 使用不同过滤条件** | 阈值不适用导致真假混合 |
 | 2 | **`--java-options` 正确使用** | `-J is not a recognized option` |
-| 3 | **输出文件必须带 `.tbi` 索引** —— 由 GATK 自动写出，**不要**手工 `tabix` | 下游工具无法使用 `.vcf.gz`。手工补 tabix 会因索引已存在而 rc=1，在 `set -e` 下杀死脚本（见上方索引段注释） |
+| 3 | **最终输出必须使用掩蔽脚本新建的 .tbi**，不可复用位点过滤文件索引 | 下游工具无法使用 `.vcf.gz`。手工补 tabix 会因索引已存在而 rc=1，在 `set -e` 下杀死脚本（见上方索引段注释） |
 | 4 | **过滤后验证 Ti/Tv** | 未检测的过度过滤 |
 
 ## 最终输出汇报
 
-管线完成后，LLM **必须**向用户汇报最终产出：
+通过校验后再汇报最终产出，并附上 `genotype_qc.snp` 和 `genotype_qc.indel` 分型质量摘要。
 
 ```
 ✅ WGS Pipeline Complete!
@@ -269,7 +283,7 @@ rm -f "${RUN_DIR}/.failed/05_filtering.failed"   # 清掉上一轮的陈旧失�
 
 ```
 
-> 校验器在本阶段查五件事：SNP/INDEL **各自**都有 PASS 位点（**只看 SNP 会漏掉
+> 校验器检查样本级 DP/GQ、零深度掩蔽和索引。SNP/INDEL **各自**都有 PASS 位点（**只看 SNP 会漏掉
 > 「INDEL 被滤光」** —— INDEL 的 FS/MQRankSum 阈值比 SNP 严得多，这是真实且常见的失败）、
 > Ti/Tv 落在 1.8-2.3、**产出样本数与上游一致**、以及没有大批位点的 FILTER 是 `.`
 > （`.` 是"未记录过滤判定"，说明 VariantFiltration 没跑）。

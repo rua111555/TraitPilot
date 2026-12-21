@@ -237,7 +237,7 @@
     overflow:auto;white-space:pre-wrap;word-break:break-word;font:12.5px monospace;margin:0}
   .modal .mf{padding:12px 18px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:10px}
   .modal button{border-radius:9px;padding:8px 18px;border:1px solid var(--border);cursor:pointer;font-size:13px}
-  #rejectBtn{background:transparent;color:var(--muted)}
+  #rejectBtn,#stopConfirmBtn{background:transparent;color:var(--muted)}
   #approveBtn{background:var(--accent);color:#fff;border-color:transparent}
 
   .empty-state{max-width:860px;margin:40px auto;color:var(--muted);text-align:center}
@@ -336,6 +336,7 @@
       <pre id="cmdText"></pre>
     </div>
     <div class="mf">
+      <button id="stopConfirmBtn">停止本轮</button>
       <button id="rejectBtn">拒绝</button>
       <button id="approveBtn">允许执行</button>
     </div>
@@ -368,7 +369,10 @@ function isRunning(sid){ return !!getRun(sid).running; }
 function setRun(sid, patch){
   const cur = runs.get(sid) || {};
   runs.set(sid, Object.assign(cur, patch));
-  if(sid===activeViewId) syncBusyToView();
+  if(sid===activeViewId){
+    syncBusyToView();
+    if("pendingConfirm" in patch) syncConfirmToView();
+  }
   refreshRunBar();
   return runs.get(sid);
 }
@@ -405,8 +409,13 @@ function toolLabel(p){
 function applyRunSnapshot(sid, snap, truncated){
   markRunning(sid,{running:!!snap.running, state:snap.state, run:snap.run,
                    elapsed:snap.elapsed, progress:snap.progress,
-                   pendingConfirm:snap.pending_confirm, prefix:snap.prefix,
+                   pendingConfirm:snap.running && snap.state!=="cancelling" ? snap.pending_confirm : null,
+                   confirmSnapshotSeq:snap.last_seq||0, prefix:snap.prefix,
                    lastSeq:snap.last_seq});
+  if(snap.run && getRun(sid).stopRequested){
+    setRun(sid,{stopRequested:false});
+    if(snap.running) void stopRun(sid);
+  }
   refreshRunBar();
 }
 
@@ -438,12 +447,12 @@ function stashPane(sid){
   // 流式指针随窗格一起封存；当前上下文清空，避免后台事件写进不属于它的节点
   curAssist=curFlow=curTextBox=curThinkEl=null;
   if(curThinking){ curThinking=null; curThinkingBuf=""; }
-  // 断开这条流（只退订，不取消任务）。切回来时按 cursor 续订回放。
-  // detached 标记：这是「切走」，不是「停止」—— send() 的 AbortError 分支靠它区分，
-  // 否则切走会弹「已请求停止本轮」，那是撒谎。
-  const ctl=getRun(sid).controller;
-  setRun(sid,{detached:true, streaming:false, controller:null});
-  if(ctl){ try{ ctl.abort(); }catch(e){} }
+  // 挂起的停止请求需要从 attach 事件取得轮次 ID。其余流在切换时退订。
+  if(!rt.stopRequested){
+    const ctl=rt.controller;
+    setRun(sid,{streaming:false, controller:null});
+    if(ctl) ctl.abort();
+  }
   refreshRunBar();
 }
 
@@ -675,9 +684,10 @@ async function selectSession(id, force){
   const running = !!(runInfo && runInfo.running);
   if(running){
     markRunning(id,{running:true, state:runInfo.state, run:runInfo.run,
-                    elapsed:runInfo.elapsed, progress:runInfo.progress});
+                    elapsed:runInfo.elapsed, progress:runInfo.progress,
+                    pendingConfirm:runInfo.state!=="cancelling" ? runInfo.pending_confirm : null});
   }else{
-    markRunning(id,{running:false, state:(runInfo&&runInfo.state)||null});
+    markRunning(id,{running:false, state:(runInfo&&runInfo.state)||null, pendingConfirm:null});
   }
   // ③ 如果这个会话有暂存的窗格 → 原样搬回，再从离开时的游标续播（不重放、不重建）
   const curRunId = runInfo && runInfo.run;
@@ -938,7 +948,8 @@ function refreshRunBar(){
     const r=getRun(activeViewId), p=r.progress||{};
     const cancelling = r.state==="cancelling";
     const tl = toolLabel(p);
-    const what = cancelling ? "正在取消…（正在执行的命令要等它自己返回）"
+    const what = cancelling ? (tl ? `正在等待 ${escapeHtml(tl)} 返回…` : "正在停止本轮…")
+      : r.pendingConfirm ? "等待你确认"
       : (tl ? `正在执行 ${escapeHtml(tl)}${p.hint?" · "+escapeHtml(p.hint):""}`
             : "模型生成中");
     parts.push(`<span class="dot" style="background:${cancelling?"var(--warn,#facc15)":"var(--ok,#3fb950)"}"></span>`
@@ -1140,17 +1151,20 @@ function finalize(ev){
   clearThinking(); finalizeThink();
   flushRender();
   if(viewingHistory) return;
-  const full=(ev.final||"");
-  const finalText = full.length>FINAL_MAX ? full.slice(0,FINAL_MAX)+"\n…[最终内容过长，已截断]" : full;
-  curTextBox=curTextBox||document.createElement("div");
-  if(!curTextBox.isConnected){ curTextBox.className="md"; curFlow.appendChild(curTextBox); }
-  curTextBox._buf=finalText; curTextBox.innerHTML=md(finalText);   // 全文只在此处渲染一次
-  fitFolds(curTextBox);                                            // 收尾：折叠超长的代码块/表格/引用
+  if(!ev.cancelled){
+    const full=(ev.final||"");
+    const finalText = full.length>FINAL_MAX ? full.slice(0,FINAL_MAX)+"\n…[最终内容过长，已截断]" : full;
+    curTextBox=curTextBox||document.createElement("div");
+    if(!curTextBox.isConnected){ curTextBox.className="md"; curFlow.appendChild(curTextBox); }
+    curTextBox._buf=finalText; curTextBox.innerHTML=md(finalText);
+    fitFolds(curTextBox);
+  }
   const tail=document.createElement("div");
   tail.className="tail";
   const stopTxt = ev.stop_reason && ev.stop_reason!=="end_turn" ? ` · 终止=${ev.stop_reason}` : "";
   if(ev.usage) setUsage(ev.usage);
-  tail.textContent = `完成 · ${ev.messages||""} 条上下文消息` + stopTxt + (ev.active&&ev.active.length?` · 激活 skill: ${ev.active.join(", ")}`:"");
+  tail.textContent = ev.cancelled ? "本轮已停止"
+    : `完成 · ${ev.messages||""} 条上下文消息` + stopTxt + (ev.active&&ev.active.length?` · 激活 skill: ${ev.active.join(", ")}`:"");
   curFlow.appendChild(tail);
   if(ev.resume_discarded>0){
     notice(`注意：本会话开头有 ${ev.resume_discarded} 条未完成内容未随续问发送给模型`
@@ -1190,12 +1204,13 @@ async function send(queuedText){
   if(isRunning(sid)){ queueText(text); return; }   // 运行中：排队，不丢消息
   ++viewRevision;
   if(!curSessionMeta.title) curSessionMeta.title = text.replace(/\s+/g," ").slice(0,60);
-  markRunning(sid,{running:true,state:"running"});
+  markRunning(sid,{running:true, state:"running", run:null, stopRequested:false, stopPending:null,
+                   pendingConfirm:null, confirmSnapshotSeq:0});
   addUserMsg(text); if(queuedText==null) $("#input").value=""; autosize();
   addAssistMsg();
   const body={session:sid,message:text,model:state.model,permission:state.permission};
   const ctl=new AbortController();
-  setRun(sid,{controller:ctl, detached:false, streaming:true});
+  setRun(sid,{controller:ctl, streaming:true});
   try{
     const res=await fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify(body),signal:ctl.signal});
@@ -1212,16 +1227,11 @@ async function send(queuedText){
       markRunning(sid,{running:false});
       return;
     }
-    await consume(res,sid);                   // 流带着 sid 走；切走时只有这一条会断（detached）
+    await consume(res,sid);                   // 流事件按会话 ID 路由
   }catch(e){
     if(e && e.name === "AbortError"){
-      // 两种 abort 全然不同，必须分开：
-      //   切走（detached）→ 只是退订，任务还在跑，什么都不该说；
-      //   点「停止」   → 已发 /api/cancel，但 python 杀不掉正在执行的 Bash，
-      //                 说「已停止」就是撒谎，如实讲清「要等它自己返回」。
-      if(getRun(sid).detached){ cleanupTurn(); return; }
-      notice("已请求停止本轮 —— 正在执行的命令要等它自己返回，不会立刻中断。");
-      cleanupTurn(); return;
+      if(sid===activeViewId) cleanupTurn();
+      return;
     }
     if(document.hidden) return;
     console.error("[chat] 读取响应流失败：", e);
@@ -1317,7 +1327,8 @@ function handleEvent(block, sid){
     // 取消/出错时尾部内容不在磁盘上，所以那种情况下保留暂存窗格 —— 否则用户切回来
     // 会看不到刚才那段报错输出，只剩一个干净的旧历史。
     if((ev.state||"done")==="done") dropPane(rt);
-    markRunning(rt,{running:false, streaming:false, state:ev.state||"done"});
+    markRunning(rt,{running:false, streaming:false, state:ev.state||"done",
+                    stopRequested:false, stopPending:null, pendingConfirm:null});
     if(shouldRender(rt)) renderSessions();
     drainQueue(rt);                         // 本轮结束 → 自动发出排队消息
     refreshRunBar();
@@ -1331,7 +1342,12 @@ function handleEvent(block, sid){
     case "thinking": thinkDelta(ev.delta||""); break;
     case "tool_start": toolStart(ev); break;
     case "tool_end": toolEnd(ev); break;
-    case "confirm": showConfirm(ev, rt); break;
+    case "confirm":
+      // 快照已包含当前待确认状态，跳过回放中更早的审批。
+      if(ev.seq==null || ev.seq>(getRun(rt).confirmSnapshotSeq||0)){
+        setRun(rt,{pendingConfirm:ev});
+      }
+      break;
     case "notice": notice(ev.message||""); break;
     case "loop_guard": notice(ev.message||""); break;
     case "usage": setUsage(ev); break;
@@ -1367,57 +1383,60 @@ function hideConfirm(){
   state.pendingConfirm=null;
   const tag=$("#confirmFrom"); if(tag) tag.textContent="";
 }
-/* 切会话时把确认框的**归属**同步过来：
-   发问方就是新会话 → 重新弹出；否则收起（答案不能落到错误的会话上）。
-   注意沿用 pendingConfirm 里已有的 uid，不重新构造事件。 */
+/* 弹窗只显示当前会话仍在等待的确认，沿用后端给出的 uid。 */
 function syncConfirmToView(){
-  const ev = state.pendingConfirm;
-  if(ev && ev.session === activeViewId){
-    $("#cmdText").textContent=ev.command||"";
-    const tag=$("#confirmFrom"); if(tag) tag.textContent="";
-    $("#overlay").classList.add("show");
-  }else{
-    $("#overlay").classList.remove("show");
-  }
+  const ev=getRun(activeViewId).pendingConfirm;
+  if(ev) showConfirm(ev, activeViewId);
+  else hideConfirm();
 }
 $("#approveBtn").addEventListener("click", async()=>{ await answerConfirm(true); });
 $("#rejectBtn").addEventListener("click", async()=>{ await answerConfirm(false); });
+$("#stopConfirmBtn").addEventListener("click", ()=>{
+  if(state.pendingConfirm) void stopRun(state.pendingConfirm.session);
+});
 async function answerConfirm(approve){
   const ev=state.pendingConfirm;
-  const owner=(ev && ev.session) || activeViewId;   // 发问方，不是「正在看的」
-  hideConfirm();
   if(!ev) return;
-  await fetch("/api/confirm",{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({session:owner,uid:ev.uid,approve})});
+  const owner=ev.session;
+  try{
+    const res=await fetch("/api/confirm",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({session:owner,uid:ev.uid,approve})});
+    if(!res.ok && res.status!==404) throw new Error(`HTTP ${res.status}`);
+    if(getRun(owner).pendingConfirm?.uid===ev.uid) setRun(owner,{pendingConfirm:null});
+  }catch(e){
+    if(owner===activeViewId) notice("提交确认失败，请重试。");
+  }
 }
 
 /* ---------------- 停止 / 导出 ---------------- */
-async function stopRun(){
-  const sid=activeViewId;                  // 只停**当前会话**，不碰别的会话在跑的轮次
-  // ⚠️ 不要在这里 `if(!isRunning(sid)) return;`：本地 runs 表只是**镜像**，
-  //    可能与后端不一致（如刷新后、或事件流漏了一段）。那样会在「后端其实在跑」
-  //    时直接返回 —— 用户按了按钮，却**一点反馈都没有**（本文件曾如此）。
-  //    改为总是问后端一次，由后端的事实回答「到底有没有在跑」。
-  const wasRunning = isRunning(sid);
-  if(wasRunning){
-    // 先清 detached：否则下面 abort 触发的 AbortError 会被当成「切走」而静默吞掉
-    setRun(sid,{detached:false, state:"cancelling"});
-    try{ const c=getRun(sid).controller; if(c) c.abort(); }catch(e){}
-    setRun(sid,{controller:null});
+async function stopRun(sid=activeViewId){
+  const r=getRun(sid);
+  if(r.stopPending || r.state==="cancelling") return;
+  if(r.streaming && !r.run){
+    // 等首个 attach 事件带回 run ID，避免误停上一轮或在当前轮尚未注册时丢掉请求。
+    setRun(sid,{stopRequested:true});
+    return;
   }
+  const pending=Symbol();
+  setRun(sid,{stopPending:pending});
   try{
-    const j=await (await fetch("/api/cancel",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({session:sid})})).json();
-    // 后端只能协作式取消：正在执行的 Bash 要等它自己超时返回，如实说明
-    if(j && j.cancelled===false){
-      notice(wasRunning
-        ? "已请求中断，但后端未记录到运行中的轮次（可能刚刚已结束）。"
-        : "该会话当前没有正在运行的轮次。");
+    const res=await fetch("/api/cancel",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({session:sid,run:r.run||null})});
+    const j=await res.json();
+    if(res.status===404 || j.cancelled===false){
+      if(sid===activeViewId) notice("该会话当前没有可停止的轮次。");
+      return;
     }
+    if(!res.ok || !j.ok) throw new Error(j.error||`HTTP ${res.status}`);
+    const current=getRun(sid);
+    if(current.stopPending!==pending) return;
+    setRun(sid,{state:j.state||current.state, pendingConfirm:null});
+    if(sid===activeViewId && !current.streaming) await selectSession(sid,true);
   }catch(e){
-    notice("中断请求失败：" + (e && e.message ? e.message : e));
+    if(sid===activeViewId) notice("中断请求失败："+(e.message||e));
+  }finally{
+    if(getRun(sid).stopPending===pending) setRun(sid,{stopPending:null});
   }
-  refreshRunBar();
 }
 
 function exportChat(){
@@ -1474,7 +1493,7 @@ $("#newBtn").addEventListener("click", ()=>{
   syncBusyToView();          // 新会话一定是空闲的 → 按钮回到「发送」态
   $("#input").focus();
 });
-$("#stopBtn").addEventListener("click", stopRun);
+$("#stopBtn").addEventListener("click", ()=>stopRun());
 $("#exportBtn").addEventListener("click", exportChat);
 $("#skillsBtn").addEventListener("click", openDrawer);
 $("#drawerClose").addEventListener("click", closeDrawer);
@@ -1512,7 +1531,7 @@ inputEl.addEventListener("keydown", e=>{
   }
 });
 inputEl.addEventListener("input", autosize);
-// 发送按钮在空闲时=发送，运行中=强制中断
+// 发送按钮在空闲时发送消息，运行中请求停止本轮
 sendBtn.addEventListener("click", onPrimary);
 function onPrimary(){ if(state.busy) stopRun(); else send(); }
 function autosize(){ inputEl.style.height="auto"; inputEl.style.height=Math.min(inputEl.scrollHeight,180)+"px"; }
@@ -1526,7 +1545,7 @@ function setBusy(b){
   const run=document.getElementById("sendIconRun"), idle=document.getElementById("sendIconIdle");
   if(run&&idle){ run.style.display=b?"":"none"; idle.style.display=b?"none":""; }
   sendBtn.classList.toggle("running", b);
-  sendBtn.title = b ? "强制中断本轮任务" : "发送";
+  sendBtn.title = b ? "停止本轮对话" : "发送";
 }
 /* 中断/异常收尾：把流式中的思考与正文落定，并重算折叠 —— 否则被打断的那段
    会停在「还没渲染 + 没折叠」的状态（Bash 的中断路径以前什么都不做）。 */

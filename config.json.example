@@ -10,6 +10,9 @@
   "skills_dir": "skills",
   "cwd": "",
 
+  "//permission_roots": "启动前填写外部输入和输出目录的绝对路径。项目目录、本会话生成的脚本和日志无需填写。",
+  "permission_roots": [],
+
   "//可选功能": "—— 内置能力默认开启；以下开关可单独关闭 ——",
 
   "retrieval": true,
@@ -26,9 +29,6 @@
   "write_approval": true,
   "trace": true,
   "spill": true,
-
-  "//permission_roots": "Read/Write/Edit 等工具需要访问仓库之外的数据时，将数据的绝对路径加到此数组。",
-  "permission_roots": [],
 
   "//sandbox": "host 可直接调用宿主机 Conda 工具；rlimit/docker 根据机器环境选择。",
   "sandbox": "host",

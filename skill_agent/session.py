@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .agent import Agent
-from .client import AnthropicClient
+from .client import AnthropicClient, RequestCancelled
 from .compaction import SummaryCompressor
 from .config import Config, default_checkpoint_dir, default_memory_dir
 from .memory import MemoryStore
@@ -36,7 +36,7 @@ def attach_all(agent: Agent, cfg: Config, *, session_id: str | None = None) -> A
     # ---- M12 摘要压缩 ----
     if cfg.summary_compaction:
         agent.summary_compressor = SummaryCompressor()
-        agent.summarize = _make_summarizer(cfg)
+        agent.summarize = _make_summarizer(cfg, lambda: agent.cancel_event)
     return agent
 
 
@@ -49,7 +49,7 @@ def resume_into(agent: Agent, store: SessionStore, session_id: str) -> dict:
     return {"restored": n, "discarded": data["discarded"], "meta": data["meta"]}
 
 
-def _make_summarizer(cfg: Config):
+def _make_summarizer(cfg: Config, cancel_event):
     """构造一个 summary 回调：非流式、低 max_tokens 的独立客户端，失败返回 None。"""
     client = AnthropicClient(
         base_url=cfg.base_url, api_key=cfg.api_key,
@@ -57,11 +57,14 @@ def _make_summarizer(cfg: Config):
         max_tokens=min(2048, cfg.max_tokens), verbose=False)
 
     def summarize(prompt: str) -> str | None:
+        client.cancel_event = cancel_event()
         try:
             blocks, _stop, _tok = client.create(
                 system="你是上下文压缩器，只输出结构化摘要，不要寒暄。",
                 tools=[], messages=[{"role": "user", "content": prompt}],
                 stream=False, on_delta=None)
+        except RequestCancelled:
+            raise
         except Exception:
             return None
         return "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip() or None

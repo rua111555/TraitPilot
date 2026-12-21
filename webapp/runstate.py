@@ -55,7 +55,7 @@ class Subscriber:
             ev = self.run.pull(self)
             if ev is not None:
                 return ev
-            if self.run.state in TERMINAL and self.cursor > self.run.last_seq:
+            if self.run.state in TERMINAL and self.cursor >= self.run.last_seq:
                 return None
             remain = deadline - time.monotonic()
             if remain <= 0:
@@ -100,20 +100,23 @@ class Run:
 
     # ---------- 事件日志 ----------
     def emit(self, ev: dict) -> int:
-        """唯一写入口。任何 emit 都不因「无人订阅」而丢弃。"""
+        """追加事件，即使当前无人订阅。"""
         with self._lock:
-            self.last_seq += 1
-            seq = self.last_seq
-            rec = dict(ev)
-            rec["seq"] = seq
-            rec["run"] = self.run_id
-            self._log.append(rec)
-            self._log_bytes += len(str(rec))
-            self._evict_locked()
-            self._note_progress_locked(rec)
-            for s in self._subs:
-                s.notify()
+            if self.cancel_event.is_set() and ev.get("type") in ("text", "thinking"):
+                return self.last_seq
+            seq = self._append_locked(ev)
+            for sub in self._subs:
+                sub.notify()
             return seq
+
+    def _append_locked(self, ev: dict) -> int:
+        self.last_seq += 1
+        rec = {**ev, "seq": self.last_seq, "run": self.run_id}
+        self._log.append(rec)
+        self._log_bytes += len(str(rec))
+        self._evict_locked()
+        self._note_progress_locked(rec)
+        return self.last_seq
 
     def _evict_locked(self) -> None:
         """按条数/字节双上限淘汰最旧事件（整事件淘汰，抬高 truncated_before）。"""
@@ -186,22 +189,28 @@ class Run:
         with self._lock:
             if self.state in TERMINAL:
                 return
-            self.state = state
+            if state == DONE and self.cancel_event.is_set():
+                state = CANCELLED
             self.ended_at = time.time()
             self.final = final
             self.error = error
-            if result:
-                self.result = result
-            subs = list(self._subs)
-        for s in subs:
-            s.notify()
+            self.result = result or {}
+            if state == ERROR:
+                self._append_locked({"type": "error", "message": error})
+            else:
+                self._append_locked({**self.result, "type": "done", "final": final,
+                                     "cancelled": state == CANCELLED})
+            self.state = state
+            for sub in self._subs:
+                sub.notify()
 
-    def mark_cancelling(self) -> None:
+    def mark_cancelling(self) -> bool:
         with self._lock:
             if self.state in TERMINAL:
-                return
+                return False
+            self.cancel_event.set()
             self.state = CANCELLING
-        self.cancel_event.set()
+            return True
 
     @property
     def running(self) -> bool:

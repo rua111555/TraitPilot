@@ -147,6 +147,15 @@ vcftools --vcf LDdecay.vcf --chr 7 --from-bp 28253019 --to-bp 30637296 \
          --recode --out ABFT.block.region
 ```
 
+## 多模型汇总
+
+在 `run.params.json` 的 `significance_sources` 列出同一分析批次中各性状的全部模型文件。
+每项用 `{"trait":"IMF","label":"GEMMA","path":"/absolute/model.assoc.txt","p_column":"p_wald"}` 的格式。模型名用 GEMMA、GLM、MLM、FarmCPU，与验证报告一致。
+rMVP 写明真实 P 值列，如 `IMF.MLM`。默认按每个模型的有效 P 值数计算 Bonferroni 阈值。使用计划明确的其他阈值时填写每项的 `threshold` 并在汇报中注明。
+门禁从原始关联文件重算各模型检验数、显著数和最小 P，并写入 `.verify/04_visualize.json`。
+按性状去重的清单为 `out/significant_snps.tsv`，包含每个 SNP 达标的模型及对应 P 值。跨模型并集不能当成独立关联区域数。
+旧的单模型清单只可作为该模型的附件。使用完整清单选择 LD 区域。
+
 ## 脚本模板（SESSION-SAFE）
 
 ```bash
@@ -165,13 +174,16 @@ rm -f "${DONE_FILE}"
 echo $$ > "${PID_FILE}"; trap 'rm -f "${PID_FILE}"' EXIT
 
 # 输入/输出占位（由 gwas-pipeline 生成脚本时替换为实际值）
-SIG_TXT="..."                 # 上游显著位点清单（S2/S3 产出的候选位点文件）
-SOURCE="..."                  # 上游关联结果（GEMMA assoc 或 rMVP CSV；用于重算清单）
+SIG_TXT=""                 # 上游显著位点清单（S2/S3 产出的候选位点文件）
+SOURCE=""                  # 上游关联结果（GEMMA assoc 或 rMVP CSV；用于重算清单）
 REGION="..."                  # 候选区域 chr:start-end（可空）
 REGION_GT="..."               # 区域基因型文件（可空）
 
 # 上游产出的显著位点清单与区域基因型拷入 out/
-cp "${SIG_TXT}" "${RUN_DIR}/out/" 2>/dev/null || true
+mkdir -p "${RUN_DIR}/out"
+if [ -n "${SIG_TXT}" ]; then
+    cp "${SIG_TXT}" "${RUN_DIR}/out/"
+fi
 cp *.ped "${RUN_DIR}/out/" 2>/dev/null || true
 
 # ─── 阶段收尾：先校验，再决定写哪个标记 ───

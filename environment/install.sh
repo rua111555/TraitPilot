@@ -13,7 +13,7 @@
 #   bash environment/install.sh --conda ~/miniconda3
 #
 # 安装内容（详见下方各规格表）：
-#   ① conda 虚拟环境 Agent      WGS/GWAS 管线 + harness 本体（requests/PyYAML/flask）
+#   ① conda 虚拟环境 Agent      WGS/GWAS 管线 + harness 本体（HTTPX/PyYAML/flask）
 #   ② conda 虚拟环境 r-gwas     GWAS 的 R 关联/出图
 #   ③ conda 虚拟环境 Phenotype  表型提取的 ML 栈（torch/transformers…）
 #   ④ 本地额外软件              独立二进制 + 命令行工具
@@ -82,7 +82,7 @@ PHENO_TORCH_INDEX="https://download.pytorch.org/whl/cu126"
 
 # 【harness 本体 pip 依赖】装进 Agent 虚拟环境（Agent 本体与 WGS/GWAS 共用此环境）
 HARNESS_PKGS=(
-  "requests>=2.31"     # 2.33.1
+  "httpx[socks]>=0.28,<1"
   "PyYAML>=6.0"        # 6.0.3
   "flask>=3.0"         # 3.1.3 仅 Web 前端
 )
@@ -212,7 +212,7 @@ do_agent() {
   for t in bwa samtools bcftools tabix gatk fastp plink numactl java; do
     [ -x "$CONDA/envs/$AGENT_ENV_NAME/bin/$t" ] && ok "$t 就位" || warn "$t 缺失"
   done
-  # harness 本体（requests/PyYAML/flask）装进 Agent 环境，与管线共用
+  # harness 本体（HTTPX/PyYAML/flask）装进 Agent 环境，与管线共用
   local APY="$CONDA/envs/$AGENT_ENV_NAME/bin/python"
   if [ -x "$APY" ]; then
     "$APY" -c 'import numpy, scipy' 2>/dev/null \
@@ -220,7 +220,7 @@ do_agent() {
     step "①b harness 本体 pip 依赖（装进 $AGENT_ENV_NAME 环境）"
     if [ "$DRY" = 1 ]; then echo "  [dry-run] pip install ${HARNESS_PKGS[*]}"; else
       "$APY" -m pip install --quiet "${HARNESS_PKGS[@]}" || die "harness pip 安装失败"
-      "$APY" -c "import requests,yaml,flask" && ok "requests / PyYAML / flask 就位"
+      "$APY" -c "import httpx,yaml,flask" && ok "HTTPX / PyYAML / flask 就位"
     fi
   else
     warn "Agent 环境无 python，跳过 harness 依赖"

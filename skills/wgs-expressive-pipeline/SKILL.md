@@ -24,6 +24,15 @@ allowed-tools:
 > 校验结果值；未通过则写 `.failed` 且**不写** `.done`，编排层据此停止推进。
 > 这是防「中途错误传到后面步骤」的关键 —— 光靠 `.done` 存在与否判成功是不够的。
 
+## 分型质量与恢复
+
+阶段 4 和 5 的报告须有 `genotype_qc`。检查 DP=0、DP 1–2、GQ 为零、GQ 低于 20、未知质量和各样本分布。
+每个样本至少要有同一条非缺失 GT 同时具备正深度和可读的 GQ，报告分别列出可评估数和 DP 为零且已缺失的数量。
+联合 VCF 保留原始记录，阶段 5 必须用 `mask_zero_depth.sh wgs` 生成并验证新的 SNP 和 INDEL 文件。
+旧报告缺少分型质量证据、工具超时或状态为 INCOMPLETE 时停止推进。已存在的健康产物先重验。
+单次流式扫描默认上限 14,400 秒，按数据量设置正整数环境变量 `TRAITPILOT_VCF_TIMEOUT`。
+不得把超时改成软告警，不得用部分样本的报告替代全队列。重新生成文件后重建索引并重新验证。
+
 ## 子 Skill 一览
 
 | 阶段 | 子 Skill | 功能 |
@@ -77,15 +86,10 @@ allowed-tools:
 
 每阶段用**两层保护**启动：
 ```bash
-# Bash(background: true) — Harness 跟踪，本轮工具调用立即返回，对话框不阻塞
-# nohup ... & + 重定向 — 终端退出后进程继续运行，且父进程不会等在管道上
-nohup conda run -n Agent bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
+conda run -n Agent bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1
 ```
 
-> ⚠️ 两个**必须**写对的地方（写错会导致这一轮卡住到命令结束）：
-> - 参数名是 **`background`**，不是 `run_in_background`（后者会被忽略）
-> - 必须把 stdout/stderr **重定向**走（`> ... 2>&1`）。只写 `nohup ... &` 而不重定向时，
->   子进程仍持有父进程的输出管道，父进程要等到子进程退出才返回 —— 等于没有后台化。
+> 使用 Bash 工具的 `background=true`，启动后立即结束本轮。不要再加 `&`，否则看门狗会提前收到启动命令的退出码，错过真正的校验结果。后台完成通知只汇报和建议下一步。
 
 ### 2. 监测机制（.done + .pid + .verify 三重确认）
 
@@ -334,23 +338,7 @@ log_done "Stage 1 complete (校验通过)"
 
 ### 3. 错误自动总结机制
 
-**任何时候遇到管线运行错误，必须自动执行以下步骤，不得跳过：**
-
-1. **分析根因**：读取日志文件，找出报错的具体命令和错误信息
-2. **记录到对应子 skill**：将根因、解决方案写入对应子 skill 的 SKILL.md 或 usage-guide.md 的「错误预防清单」中（新增一条或更新已有条目）
-3. **记录到编排层**：在编排层 SKILL.md 的「错误预防」表格中新增一行
-4. **告知用户**：一句话说明错在哪、为什么、已记录
-
-**记录格式（子 skill）：**
-```markdown
-| N | **新发现的错误描述** — 日志关键信息 | 违反后果 |
-```
-**记录格式（编排层）：**
-```markdown
-| N | 新发现的错误描述 | 相关阶段 |
-```
-
-**不得做：** 修复完就过去了、下次同样的错再犯一次、让用户帮你总结错误。
+读取本轮 `.verify` 和日志，定位最早失效阶段。经验库会自动区分校验失败与需复核项，使用 `/lessons` 查看。超时或检查不完整先解决资源和校验问题、复核原产物；DP=0 残留按样本掩蔽并重建索引；名单、索引或文件变动需重验相应阶段。修正脚本后仍遵循原审批规则。仅报告本轮证据支持的结论，不把单次日志或样本信息写入公共 Skill。
 
 ### 4. 数据库机制
 
@@ -420,6 +408,43 @@ if d.get("pass") is not True:
     print("blocked"); sys.exit(0)
 if not (d.get("checks") or []):
     print("empty"); sys.exit(0)
+if d.get("incomplete_checks") or d.get("hard_failures") or d.get("status", "PASS") != "PASS":
+    print("blocked"); sys.exit(0)
+if stage in ("03_haplotypecaller", "04_joint_genotyping", "05_filtering"):
+    from pathlib import Path
+    params = Path(p).parents[1] / "run.params.json"
+    try:
+        samples = json.loads(params.read_text(encoding="utf-8"))["sample_names"]
+        if not isinstance(samples, list) or not samples or len(set(samples)) != len(samples):
+            raise ValueError
+    except Exception:
+        print("blocked"); sys.exit(0)
+    import os
+    files = d.get("verified_vcfs") or {}
+    required = {"03_haplotypecaller": {"gvcf[" + s + "]" for s in samples},
+                "04_joint_genotyping": {"joint"}, "05_filtering": {"snp", "indel"}}[stage]
+    if not required.issubset(files):
+        print("blocked"); sys.exit(0)
+    for pair in files.values():
+        if len(pair) != 2:
+            print("blocked"); sys.exit(0)
+        for path, *identity in pair:
+            t = os.stat(path)
+            if identity != [t.st_dev, t.st_ino, t.st_size, t.st_mtime_ns, t.st_ctime_ns]:
+                print("blocked"); sys.exit(0)
+    passed = {c["name"] for c in d["checks"] if c.get("level") == "hard" and c.get("passed") is True and not c.get("skipped")}
+    if stage == "03_haplotypecaller":
+        expected = {"gvcf[" + s + "].genotypes" for s in samples}
+        observed = {k for k in passed if k.startswith("gvcf[") and k.endswith("].genotypes")}
+        if observed != expected or "gvcf_coverage" not in passed:
+            print("blocked"); sys.exit(0)
+    for label in {"04_joint_genotyping": ["joint"], "05_filtering": ["snp", "indel"]}.get(stage, []):
+        stats = d.get("genotype_qc", {}).get(label) or {}
+        by_sample = stats.get("by_sample") or {}
+        if (label + ".genotypes" not in passed or set(by_sample) != set(samples)
+                or not all(b.get("dp_gq_assessed") for b in by_sample.values())
+                or (label != "joint" and (stats.get("dp_zero_called") != 0 or stats.get("dp_zero_nonpass_called") != 0))):
+            print("blocked"); sys.exit(0)
 print("ok")' "${RUN_DIR}/.verify/${stage_name}.json" "${stage_name}" 2>/dev/null || true)
         if [ "${verdict}" != "ok" ]; then
             echo "⛔ ${stage_name} 有 .done 但**校验报告不可采信**（${verdict:-取不到}）——"

@@ -170,6 +170,22 @@ class ToolSet:
         """每轮对话开始时复位「本轮已启动后台任务」标记。"""
         self._bg_started_this_turn = False
         self.background_handoff = None
+        self.collect_background_learning()
+
+    def collect_background_learning(self):
+        if not self.learning or callable(self.on_bg_start):
+            return
+        for task_id, task in list(self._bg_tasks.items()):
+            if not task.get("learning"):
+                continue
+            status = BG_ROOT / task_id / "exit_code"
+            try:
+                if status.resolve() != status or not status.is_file():
+                    continue
+                code = int(status.read_text().strip())
+            except (ValueError, OSError, RuntimeError):
+                continue
+            self.learning.background({"task_id": task_id, "learning": task.pop("learning")}, f"exit:{code}", BG_ROOT)
 
     @staticmethod
     def _deletion_reason(command: str) -> str:
@@ -317,7 +333,11 @@ class ToolSet:
             if skill is None:
                 return ToolResult(
                     f"没有名为 `{name}` 的 skill。可用：\n" + self._skill_help(), True)
-            return ToolResult(skill.instructions())
+            instructions = skill.instructions()
+            hints = self.learning.prevention(name) if self.learning else ""
+            if hints:
+                instructions += "\n\n本项目相关校验经验（先核对本轮证据）：\n" + hints
+            return ToolResult(instructions)
         return Tool(
             name="Skill",
             description=(
@@ -353,6 +373,8 @@ class ToolSet:
                 return self._bash_background(command, str(args.get("description", "")), attempt)
             t0 = time.monotonic()
             argv, kw = self.sandbox.fg(command, self.cwd, timeout)
+            if attempt:
+                kw["env"] = self.learning.environment(attempt)
             try:
                 proc = subprocess.run(argv, capture_output=True, text=True, **kw)
             except subprocess.TimeoutExpired:
@@ -454,11 +476,14 @@ class ToolSet:
         script, launch_argv = self.sandbox.bg(
             command, self.cwd, task_id, pidf, log, d / "command.sh")
         (d / "command.sh").write_text(script, encoding="utf-8")
-        subprocess.Popen(launch_argv, cwd=str(self.cwd))
-        self._bg_tasks[task_id] = {"log": log, "pid": pidf, "cmd": command}
+        env = self.learning.environment(attempt) if attempt else None
+        subprocess.Popen(launch_argv, cwd=str(self.cwd), env=env)
+        self.remember_bg_task(task_id, command)
+        if attempt and not callable(self.on_bg_start):
+            self._bg_tasks[task_id]["learning"] = attempt
         res = ToolResult(
-            f"已在后台启动（task_id={task_id}）。\n日志：{log}\n"
-            "后续可用 TaskOutput(log_path=...) 或 Read/Bash 查看进度；"
+            f"已在后台启动（task_id={task_id}）。\n日志：{log}\n脚本：{d / 'command.sh'}\n"
+            "后续可用 TaskOutput(task_id=...) 或 Read 查看进度；"
             "编排管线请按各自 SKILL.md 用 .done/.pid 标记确认完成。")
         res.meta = {"task_id": task_id, "log": str(log), "pid_file": str(pidf),
                     "exit_file": str(d / "exit_code")}
@@ -471,9 +496,15 @@ class ToolSet:
                 pass
         return res
 
+    def remember_bg_task(self, task_id: str, command: str) -> None:
+        """登记本会话启动或从会话记录恢复的后台任务。"""
+        if re.fullmatch(r"[0-9a-f]{10}", task_id):
+            directory = BG_ROOT / task_id
+            self._bg_tasks[task_id] = {"log": directory / "output.log", "cmd": command}
+
     def _tool_read(self) -> Tool:
         def run(args: dict) -> ToolResult:
-            path = self._resolve(args.get("file_path", ""))
+            path = self._resolve(args.get("file_path", ""), task_artifacts=("command.sh", "output.log"))
             if not path.is_file():
                 return ToolResult(f"文件不存在或不可读：{path}", True)
             # M7：分段读取——limit 默认 2000，最大放宽到 READ_MAX_LIMIT，避免「读不完就反复重试」
@@ -802,9 +833,8 @@ class ToolSet:
                 return ToolResult("需要 log_path 或 task_id。", True)
             if str(args.get("task_id", "")) in self._bg_tasks:
                 log = self._bg_tasks[str(args["task_id"])]["log"]
-            p = Path(log) if log else None
-            p = self._resolve(str(p), allow_abs_default=True) if p else None
-            if not p or not p.is_file():
+            p = self._resolve(str(log), task_artifacts=("output.log",))
+            if not p.is_file():
                 return ToolResult(f"日志不存在：{log}", True)
             lines = (int(args.get("lines") or 60))
             try:
@@ -816,9 +846,9 @@ class ToolSet:
             alive = ""
             pid_alive = None
             pidf = p.parent / "pid"
-            if pidf.is_file():
-                pid = pidf.read_text().strip()
+            if pidf.is_file() and pidf.resolve() == pidf:
                 try:
+                    pid = pidf.read_text().strip()
                     os.kill(int(pid), 0)
                     alive = f"（进程 {pid} 运行中）"
                     pid_alive = True
@@ -850,7 +880,8 @@ class ToolSet:
                 return f"命中危险模式 `{pat}`"
         return ""
 
-    def _resolve(self, raw: str, allow_abs_default: bool = False) -> Path:
+    def _resolve(self, raw: str, allow_abs_default: bool = False, *,
+                 task_artifacts: tuple[str, ...] = ()) -> Path:
         p = Path(raw).expanduser()
         if not p.is_absolute():
             p = self.cwd / p
@@ -858,6 +889,11 @@ class ToolSet:
         # M8a：工作区路径边界（默认关闭；开启时越界抛 ToolError，被 execute 捕获为可见报错）
         reason = self.permission_model.check_path(p)
         if reason:
+            # 内部脚本/日志只能由读工具访问，且必须是本会话已登记的任务。
+            if p.name in task_artifacts and p.parent.parent == BG_ROOT.resolve():
+                if p.parent.name in self._bg_tasks:
+                    return p
+                raise ToolError(f"当前会话未登记此后台任务：{p}\n请回到启动任务的会话查看。")
             raise ToolError(reason)
         return p
 

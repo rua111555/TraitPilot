@@ -3,6 +3,7 @@
 - POST /api/chat           发起一轮对话，返回 text/event-stream（流式增量/工具事件/确认请求）
 - POST /api/confirm        对某条待确认命令给出 approve / reject
 - GET  /api/skills|models|config
+- GET  /healthz            本地服务探活，不请求模型服务
 - POST /api/clear          清空某会话上下文
 """
 from __future__ import annotations
@@ -53,6 +54,11 @@ def favicon():
     return Response("", status=204)
 
 
+@app.get("/healthz")
+def healthz():
+    return jsonify({"ok": True})
+
+
 @app.get("/api/config")
 def api_config():
     cfg = CFG_REF["config"]
@@ -82,12 +88,7 @@ def _fetch_models() -> list[str]:
 
         client = AnthropicClient(CFG_REF["config"].base_url, CFG_REF["config"].api_key,
                                  CFG_REF["config"].model, 64)
-        import requests
-
-        r = requests.get(f"{client.base_url}/v1/models",
-                         headers={"Authorization": f"Bearer {client.api_key}"}, timeout=8)
-        if r.ok:
-            ids = [m.get("id") for m in r.json().get("data", []) if m.get("id")]
+        ids = client.list_models()
     except Exception:
         pass
     ids = ids or ["claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5"]
@@ -266,12 +267,7 @@ def api_confirm():
 
 @app.post("/api/cancel")
 def api_cancel():
-    """停止某会话正在运行的轮次（协作式：置 cancelling + 拒绝所有待确认命令）。
-
-    幂等；**不动订阅者** —— 前端可以留在流上看着这一轮收尾，而不是立刻断线。
-    注意：正在执行的 Bash 无法被强杀（python 不能杀线程），要等它的内层超时返回，
-    所以这之后 state 会先停在 cancelling，前端据此如实显示「正在取消…」。
-    """
+    """停止当前轮的模型请求，并拒绝仍在等待批准的工具调用。"""
     data = request.get_json(silent=True) or {}
     sid = data.get("session")
     s = _sessions().get(sid) if sid else None
@@ -387,19 +383,13 @@ def _sse_for(session, run, after: int = 0):
             ev = sub.next_event(timeout=15.0)
             if ev is None:
                 if run.state in runstate.TERMINAL:
+                    if sub.cursor < run.last_seq:
+                        continue
+                    yield fmt({"type": "end", "run": run.run_id, "state": run.state})
                     break
                 yield ": keepalive\n\n"
                 continue
-            if ev.get("type") == "__end__":
-                # 终结帧：只发给「跟到末尾」的订阅者，回放旧日志时不误触发
-                if run.state in runstate.TERMINAL:
-                    yield fmt({"type": "end", "run": run.run_id, "state": run.state})
-                    break
-                continue
             yield fmt(ev)
-            if run.state in runstate.TERMINAL and sub.cursor >= run.last_seq:
-                yield fmt({"type": "end", "run": run.run_id, "state": run.state})
-                break
     except GeneratorExit:
         pass
     finally:

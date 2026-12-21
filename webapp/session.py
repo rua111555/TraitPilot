@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import queue
 import re
 import threading
@@ -12,9 +11,7 @@ from pathlib import Path
 
 from skill_agent.config import default_checkpoint_dir
 
-# 确认请求在无人应答时的等待上限：超时自动拒绝。
-# 没有它，断线后无人能回答的 confirm 会让 agent 线程**永久挂住**（改造前确有此事）。
-CONFIRM_TIMEOUT = int(os.environ.get("SKILL_AGENT_CONFIRM_TIMEOUT", "300"))
+from .runstate import Run
 
 
 class Hooks:
@@ -25,7 +22,7 @@ class Hooks:
 
     @property
     def cancelled(self) -> bool:
-        return self.session.cancel_event.is_set()
+        return self.session.cancelled()
 
     def emit(self, ev: dict) -> None:
         r = self.session.attach_run() or self.session.last_run()
@@ -44,7 +41,6 @@ class WebSession:
         self.tools = tools
         self.hooks = hooks
         self.agent = None                     # 由 SessionManager 构建（共享 hooks）
-        self.cancel_event = threading.Event()
         self._confirms: dict[str, threading.Event] = {}
         self._answers: dict[str, bool] = {}
         self.created_at = time.time()
@@ -73,7 +69,6 @@ class WebSession:
 
         返回 None 表示该会话已有非终态 Run（调用方应回 409 并附当前 run 快照）。
         """
-        from .runstate import Run
         with self._run_lock:
             if self.run is not None and self.run.running:
                 return None
@@ -82,7 +77,6 @@ class WebSession:
             r.prefix = prefix
             r.background_tasks = background_tasks
             self.run = r
-            self.cancel_event = r.cancel_event   # 线程与我们共用同一个取消事件
             return r
 
     def attach_run(self):
@@ -126,8 +120,10 @@ class WebSession:
         try:
             data = json.loads(self._bg_state_path.read_text(encoding="utf-8"))
             for tid, t in (data.get("tasks") or {}).items():
-                if tid not in self.bg_tasks:
+                if isinstance(t, dict) and tid not in self.bg_tasks:
                     self.bg_tasks[tid] = t
+                    if self.tools is not None:
+                        self.tools.remember_bg_task(tid, str(t.get("cmd") or ""))
         except Exception:
             pass
 
@@ -148,51 +144,50 @@ class WebSession:
 
     def cancel(self, run_id: str | None = None) -> bool:
         """请求取消当前轮次。幂等。不改订阅者（前端可留在流上看收尾）。"""
-        r = self.run
-        if r is None:
-            return False
-        if run_id and r.run_id != run_id:
-            return False
-        r.mark_cancelling()
-        for uid, ev in list(self._confirms.items()):
-            self._answers[uid] = False
-            ev.set()
-        return True
+        with self._run_lock:
+            r = self.run
+            if r is None or (run_id and r.run_id != run_id) or not r.mark_cancelling():
+                return False
+            for uid, ev in self._confirms.items():
+                self._answers[uid] = False
+                ev.set()
+            return True
 
     def cancelled(self) -> bool:
-        return self.cancel_event.is_set()
+        r = self.run
+        return r is not None and r.cancel_event.is_set()
 
     # ---------- 确认桥 ----------
     def ask_confirm(self, command: str, reason: str) -> bool:
         """把确认请求同时放进事件日志（可回放）与待确认表（可查询）。"""
         uid = uuid.uuid4().hex[:8]
         ev = threading.Event()
-        self._confirms[uid] = ev
-        r = self.run
-        if r is not None:
-            with r._lock:
-                r.pending_confirms[uid] = {"command": command, "reason": reason}
-            r.emit({"type": "confirm", "uid": uid, "command": command, "reason": reason})
-        # 无人能回答时不该永久挂住线程：超时自动拒绝，并让用户看得见
-        answered = ev.wait(timeout=CONFIRM_TIMEOUT)
-        if not answered:
+        with self._run_lock:
+            r = self.run
+            if r is not None and r.cancel_event.is_set():
+                return False
+            self._confirms[uid] = ev
             if r is not None:
-                r.emit({"type": "notice",
-                        "message": f"确认请求超时（{CONFIRM_TIMEOUT}s）无人应答，已自动拒绝："
-                                   f"{command[:120]}"})
-        self._confirms.pop(uid, None)
-        if r is not None:
-            with r._lock:
-                r.pending_confirms.pop(uid, None)
-        return self._answers.pop(uid, False)
+                with r._lock:
+                    r.pending_confirms[uid] = {"command": command, "reason": reason}
+                r.emit({"type": "confirm", "uid": uid, "command": command, "reason": reason})
+        # 断线只退订。确认请求保留到用户答复或手动停止本轮。
+        ev.wait()
+        with self._run_lock:
+            self._confirms.pop(uid, None)
+            if r is not None:
+                with r._lock:
+                    r.pending_confirms.pop(uid, None)
+            return self._answers.pop(uid, False)
 
     def resolve_confirm(self, uid: str, approve: bool) -> bool:
-        ev = self._confirms.get(uid)
-        if ev is None:
-            return False
-        self._answers[uid] = approve
-        ev.set()
-        return True
+        with self._run_lock:
+            ev = self._confirms.get(uid)
+            if ev is None or ev.is_set() or self.cancelled():
+                return False
+            self._answers[uid] = approve
+            ev.set()
+            return True
 
     # ---------- 运行 ----------
     def run_turn(self, run) -> None:
@@ -200,19 +195,22 @@ class WebSession:
 
         事件写进 run 的日志（无人订阅也不丢）；HTTP 断开只是退订，不碰这里。
         """
-        self.cancel_event = run.cancel_event
+        self.agent.cancel_event = run.cancel_event
         try:
             tasks = run.background_tasks
+            prompt = run.prompt
             if tasks:
                 from .bgwatch import BackgroundWatcher
                 if self.tools.learning:
                     from skill_agent.tools import BG_ROOT
                     for _, task, status in tasks:
-                        self.tools.learning.background(task, status, BG_ROOT)
+                        note = self.tools.learning.background(task, status, BG_ROOT)
+                        if note:
+                            prompt += "\n后台核验提示（仍须核对本轮报告）：\n" + note
                 self.tools.report_only = True
             try:
                 final = self.agent.answer(
-                    run.prompt,
+                    prompt,
                     on_delta=lambda t: run.emit({"type": "text", "delta": t}),
                     on_thinking=lambda t: run.emit({"type": "thinking", "delta": t}),
                 )
@@ -225,7 +223,7 @@ class WebSession:
                 if tasks:
                     self.tools.report_only = False
             if tasks:
-                if not re.search(r"(?m)^\s*(?:[-*] +)?(?:\*\*)?下一步(?:\*\*)?[：:](?:\*\*)?\s*[^\s*]", final):
+                if not run.cancel_event.is_set() and not re.search(r"(?m)^\s*(?:[-*] +)?(?:\*\*)?下一步(?:\*\*)?[：:](?:\*\*)?\s*[^\s*]", final):
                     extra = "\n\n" + BackgroundWatcher.next_step(tasks)
                     self.agent.record_reply(extra)
                     final += extra
@@ -233,29 +231,17 @@ class WebSession:
                     task.update(notified=True, result=status)
                 self.save_bg_tasks()
                 self.last_bg_report = run.run_id
-            st = "cancelled" if run.cancel_event.is_set() else "done"
-            run.finish(st, final=final, result={
+            run.finish("done", final=final, result={
                 "messages": len(self.agent.history),
                 "active": self.agent.active_skills,
                 "usage": self.agent.usage_bar,
                 "stop_reason": getattr(self.agent._last_stop, "reason_code", None),
                 "resume_discarded": int(self.resume_info.get("discarded", 0) or 0),
             })
-            run.emit({"type": "done", "final": final,
-                      "messages": len(self.agent.history),
-                      "active": self.agent.active_skills,
-                      "usage": self.agent.usage_bar,
-                      "stop_reason": getattr(self.agent._last_stop, "reason_code", None),
-                      "resume_discarded": int(self.resume_info.get("discarded", 0) or 0),
-                      "cancelled": st == "cancelled"})
             self.resume_info = {}            # 只提示一次
         except Exception as e:  # noqa: BLE001
             msg = f"{type(e).__name__}: {e}"
             run.finish("error", error=msg)
-            run.emit({"type": "error", "message": msg})
-        finally:
-            run.emit({"type": "__end__"})
-            self.cancel_event = threading.Event()   # 复位，供下一轮使用
 
     # 兼容旧调用名（改造前叫 run，接收裸字符串）
     def run(self, user_text: str) -> None:
@@ -318,7 +304,6 @@ def build_session(session_id: str, cfg, registry) -> WebSession:
     session.load_bg_tasks()
     agent = Agent(cfg, registry, session.tools)
     agent.on_event = hooks.emit
-    agent.cancel_event = session.cancel_event
     if cfg.loop_guard:                       # M3：按配置启用死循环熔断
         from skill_agent.loopguard import LoopGuard
         agent.loopguard = LoopGuard(enabled=True, warn=cfg.loop_warn, halt=cfg.loop_halt)
@@ -346,7 +331,7 @@ def build_session(session_id: str, cfg, registry) -> WebSession:
         from skill_agent.compaction import SummaryCompressor
         from skill_agent.session import _make_summarizer
         agent.summary_compressor = SummaryCompressor()
-        agent.summarize = _make_summarizer(cfg)
+        agent.summarize = _make_summarizer(cfg, lambda: agent.cancel_event)
 
     session.agent = agent
     return session

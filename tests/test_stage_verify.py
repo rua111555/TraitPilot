@@ -156,6 +156,8 @@ def make_vcf(path, *, variants=20, sample="S1", gvcf=False, all_filtered=False,
            f"##contig=<ID=chr1,length={max(8000, pos_offset + 100 + variants * 7 + 8000)}>",
            '##FILTER=<ID=LowQual,Description="low">',
            '##INFO=<ID=QD,Number=1,Type=Float,Description="q">',
+           '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+           '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Quality">',
            '##FORMAT=<ID=GT,Number=1,Type=String,Description="g">']
     if gvcf:
         out.insert(2, '##ALT=<ID=NON_REF,Description="Represents any possible alternative allele">')
@@ -169,7 +171,7 @@ def make_vcf(path, *, variants=20, sample="S1", gvcf=False, all_filtered=False,
         alt = f"{a},<NON_REF>" if gvcf else a
         filt = "LowQual" if all_filtered else ("LowQual" if i % 10 == 0 else "PASS")
         out.append(f"chr1\t{pos_offset + 100 + i*7}\t.\t{r}\t{alt}\t50\t{filt}"
-                   f"\tQD=10\tGT\t0/1")
+                   f"\tQD=10\tGT:DP:GQ\t0/1:5:30")
     raw = path[:-3] if path.endswith(".gz") else path
     with open(raw, "w") as f:
         f.write("\n".join(out) + "\n")
@@ -1982,12 +1984,14 @@ def _mk_vcf(path, samples, n=20, gvcf=True):
     lines = ["##fileformat=VCFv4.2", "##contig=<ID=chr1,length=100000>"]
     if gvcf:
         lines.append('##ALT=<ID=NON_REF,Description="any possible alt">')
-    lines += ['##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">',
+    lines += ['##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+              '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Quality">',
+              '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">',
               "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
               + "\t".join(samples)]
     for i in range(n):
-        lines.append(f"chr1\t{100+i*10}\t.\tA\tG\t50\tPASS\t.\tGT\t"
-                     + "\t".join("0/1" for _ in samples))
+        lines.append(f"chr1\t{100+i*10}\t.\tA\tG\t50\tPASS\t.\tGT:DP:GQ\t"
+                     + "\t".join("0/1:5:30" for _ in samples))
     with open(raw, "w") as f:
         f.write("\n".join(lines) + "\n")
     assert _sh(["bgzip", "-f", raw]).returncode == 0
@@ -2282,13 +2286,15 @@ def _mk_genotype_vcf(path, samples, *, missing, n=30):
     raw = str(path)[:-3]
     lines = ["##fileformat=VCFv4.2", "##contig=<ID=chr1,length=100000>",
              '##FILTER=<ID=PASS,Description="ok">',
+             '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+             '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Quality">',
              '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">',
              "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
              + "\t".join(samples)]
     for i in range(n):
         gt = "./." if i >= n - missing else "0/1"
-        lines.append(f"chr1\t{100+i*10}\t.\tA\tG\t50\tPASS\t.\tGT\t"
-                     + "\t".join(gt for _ in samples))
+        lines.append(f"chr1\t{100+i*10}\t.\tA\tG\t50\tPASS\t.\tGT:DP:GQ\t"
+                     + "\t".join(gt + ":5:30" for _ in samples))
     with open(raw, "w") as f:
         f.write("\n".join(lines) + "\n")
     assert _sh(["bgzip", "-f", raw]).returncode == 0
@@ -2494,13 +2500,15 @@ def test_filter_dot_is_distinguished_from_all_passing(tmp_path):
     raw = str(out / "co.snp.filter.vcf.gz")
     lines = ["##fileformat=VCFv4.2", "##contig=<ID=chr1,length=100000>",
              '##FILTER=<ID=PASS,Description="ok">',
+             '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+             '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Quality">',
              '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">',
              "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1"]
     ts = [("A", "G"), ("G", "A"), ("C", "T"), ("T", "C")]
     for i in range(40):
         r, a = ts[i % 4]
         filt = "PASS" if i < 20 else "."          # 后 20 条未记录判定
-        lines.append(f"chr1\t{100+i*7}\t.\t{r}\t{a}\t50\t{filt}\t.\tGT\t0/1")
+        lines.append(f"chr1\t{100+i*7}\t.\t{r}\t{a}\t50\t{filt}\t.\tGT:DP:GQ\t0/1:5:30")
     rawp = raw[:-3]
     open(rawp, "w").write("\n".join(lines) + "\n")
     assert _sh(["bgzip", "-f", rawp]).returncode == 0

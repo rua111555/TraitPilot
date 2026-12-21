@@ -1,4 +1,12 @@
 # WGS Expressive Pipeline 工作流参考文档
+## 分型质量与恢复
+
+阶段 4 和 5 的报告须有 `genotype_qc`。检查 DP=0、DP 1–2、GQ 为零、GQ 低于 20、未知质量和各样本分布。
+联合 VCF 保留原始记录，阶段 5 必须用 `mask_zero_depth.sh wgs` 生成并验证新的 SNP 和 INDEL 文件。
+旧报告缺少分型质量证据、工具超时或状态为 INCOMPLETE 时停止推进。已存在的健康产物先重验。
+单次流式扫描默认上限 14,400 秒，按数据量设置正整数环境变量 `TRAITPILOT_VCF_TIMEOUT`。
+不得把超时改成软告警，不得用部分样本的报告替代全队列。重新生成文件后重建索引并重新验证。
+
 
 ## 概述
 
@@ -77,7 +85,7 @@ skills/
 1. **参数解析** — 解析 `--samples`、`--prefix`、`--threads`、`--db`、`--resume`
 2. **会话管理** — 创建运行目录，管理 `.done` / `.pid` / `.failed` / `.verify` 文件
 3. **用户交互** — 展示参数、脚本 → 等待用户审批 → 执行
-4. **后台执行** — `nohup` + **重定向** + `Bash(background: true)` 三层保护
+4. **后台执行** — `Bash(background: true)` 托管整个阶段，重定向日志，命令末尾禁止再加 `&`，保留实际完成状态和校验经验。
 5. **状态跟踪** — 监测 `.done` / `.failed` 标记，自动推进下一阶段
 6. **结果校验门禁** — 每阶段写 `.done` 前必须过 `stage_verify.py`；未过则写 `.failed` 并停止推进
 7. **恢复连接** — 用户说「推进 WGS」时检查各阶段状态
@@ -146,6 +154,43 @@ if d.get("pass") is not True:
     print("blocked"); sys.exit(0)
 if not (d.get("checks") or []):
     print("empty"); sys.exit(0)
+if d.get("incomplete_checks") or d.get("hard_failures") or d.get("status", "PASS") != "PASS":
+    print("blocked"); sys.exit(0)
+if stage in ("03_haplotypecaller", "04_joint_genotyping", "05_filtering"):
+    from pathlib import Path
+    params = Path(p).parents[1] / "run.params.json"
+    try:
+        samples = json.loads(params.read_text(encoding="utf-8"))["sample_names"]
+        if not isinstance(samples, list) or not samples or len(set(samples)) != len(samples):
+            raise ValueError
+    except Exception:
+        print("blocked"); sys.exit(0)
+    import os
+    files = d.get("verified_vcfs") or {}
+    required = {"03_haplotypecaller": {"gvcf[" + s + "]" for s in samples},
+                "04_joint_genotyping": {"joint"}, "05_filtering": {"snp", "indel"}}[stage]
+    if not required.issubset(files):
+        print("blocked"); sys.exit(0)
+    for pair in files.values():
+        if len(pair) != 2:
+            print("blocked"); sys.exit(0)
+        for path, *identity in pair:
+            t = os.stat(path)
+            if identity != [t.st_dev, t.st_ino, t.st_size, t.st_mtime_ns, t.st_ctime_ns]:
+                print("blocked"); sys.exit(0)
+    passed = {c["name"] for c in d["checks"] if c.get("level") == "hard" and c.get("passed") is True and not c.get("skipped")}
+    if stage == "03_haplotypecaller":
+        expected = {"gvcf[" + s + "].genotypes" for s in samples}
+        observed = {k for k in passed if k.startswith("gvcf[") and k.endswith("].genotypes")}
+        if observed != expected or "gvcf_coverage" not in passed:
+            print("blocked"); sys.exit(0)
+    for label in {"04_joint_genotyping": ["joint"], "05_filtering": ["snp", "indel"]}.get(stage, []):
+        stats = d.get("genotype_qc", {}).get(label) or {}
+        by_sample = stats.get("by_sample") or {}
+        if (label + ".genotypes" not in passed or set(by_sample) != set(samples)
+                or not all(b.get("dp_gq_assessed") for b in by_sample.values())
+                or (label != "joint" and (stats.get("dp_zero_called") != 0 or stats.get("dp_zero_nonpass_called") != 0))):
+            print("blocked"); sys.exit(0)
 print("ok")' "${RUN_DIR}/.verify/${stage_name}.json" "${stage_name}" 2>/dev/null || true)
         if [ "${verdict}" = "ok" ]; then echo "✅ ${stage_name} 已完成"
         else echo "⛔ ${stage_name} 有 .done 但校验报告不可采信（${verdict:-取不到}）—— 不算完成，不推进"

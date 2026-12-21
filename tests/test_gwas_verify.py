@@ -13,6 +13,7 @@ GWAS 各阶段的失败大多是**静默**的：`plink -maf` 没生效、位点�
 显式跳过出口：`SKILL_AGENT_ALLOW_SKIP_GWAS_TOOLS=1`。
 """
 import json
+from pathlib import Path
 import os
 import shutil
 import subprocess
@@ -52,6 +53,8 @@ def make_vcf(path, *, n_ind=N_IND, n_var=N_VAR):
     """
     samples = [f"S{i + 1}" for i in range(n_ind)]
     lines = ["##fileformat=VCFv4.2", "##contig=<ID=1>",
+             '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+             '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Quality">',
              '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
              "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(samples)]
     for j in range(n_var):
@@ -63,7 +66,7 @@ def make_vcf(path, *, n_ind=N_IND, n_var=N_VAR):
             n_het = 2 + (j % 5)
             gts = ["0/1"] * n_het + ["0/0"] * (n_ind - n_het)
         lines.append("\t".join(["1", str(1000 + j * 10), f"1:{1000 + j * 10}",
-                                "A", "G", ".", "PASS", ".", "GT"] + gts))
+                                "A", "G", ".", "PASS", ".", "GT:DP:GQ"] + [gt + ":5:30" for gt in gts]))
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     return path
@@ -188,11 +191,16 @@ def test_s0_duplicate_ids_are_blocked(tmp_path):
     assert "bfile.ids_unique" in hard(report_of(tmp_path, "00_format_convert"))
 
 
-def test_s0_pedmap_only_is_accepted_with_warning(tmp_path):
+def test_s0_pedmap_only_is_accepted_for_external_gt_only_with_warning(tmp_path):
     """只产出 ped/map（vcftools 路径）也要能过，但必须如实说"没有 bfile"。"""
     d = tmp_path / "s0pm"
     d.mkdir()
     vcf = make_vcf(str(d / "x.vcf"))
+    text = Path(vcf).read_text()
+    Path(vcf).write_text("".join(line.replace("GT:DP:GQ", "GT").replace(":5:30", "")
+                                 for line in text.splitlines(keepends=True)
+                                 if not line.startswith(("##FORMAT=<ID=DP,", "##FORMAT=<ID=GQ,"))))
+    (tmp_path / "run.params.json").write_text(json.dumps({"genotype_only": True}))
     base = str(d / "x")
     run_plink("--vcf", vcf, "--make-bed", "--out", base, "--silent")
     run_plink("--bfile", base, "--recode", "--out", base, "--silent")

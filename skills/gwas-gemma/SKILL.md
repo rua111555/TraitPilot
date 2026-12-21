@@ -8,6 +8,7 @@ description: >
   kinship .sXX.txt needs renaming). Stage 2 of the GWAS pipeline. Called by the
   orchestration skill (gwas-pipeline). 当用户提到 GEMMA、gemma、LMM、混合线性模型、关联分析
   --lmm --gk -k -c — match this skill.
+disable-model-invocation: false
 allowed-tools:
   - Read
   - Write
@@ -23,7 +24,7 @@ allowed-tools:
 **由编排 skill 调用**（`gwas-pipeline` 的 S2），也可独立使用。
 
 编排模式下，先用 `gwas_verify.py --association-input` 核对本轮 S1.5，再使用其返回的表型文件。
-每次 GEMMA 调用仅分析一个获准性状，同一轮多性状分别传 `--trait` 并使用各自的结果前缀。
+每次 GEMMA 调用仅分析一个获准性状；多性状时为每个性状使用独立运行目录并传 `--trait`，避免覆盖同名阶段凭据。
 
 ## 输入
 
@@ -31,8 +32,8 @@ allowed-tools:
 |------|------|
 | `{prefix}.snp.{bed,bim,fam}` | S0.5 过滤后 bfile |
 | `{prefix}.kin.txt` | 亲缘矩阵（GEMMA `-gk` 产出，见下） |
-| `{prefix}.cov.txt` | 协变量文件（FID IID + 各协变量，不带头） |
-| 表型 | 表型在 `.fam` 第 6 列，或用 `-p` 指定独立表型文件（FID IID pheno） |
+| `out/analysis/02_gemma.tsv` | `-c` 数值矩阵，按 FAM 顺序，首列截距 1，其余为方案指定的固定效应和 S1 主成分，不带 ID 或表头 |
+| 表型 | `-p` 使用 S1.5 获准的单列值文件，按 FAM 顺序，不带 ID 或表头 |
 
 > 表型从体系其他 skill（如 `phenotype-extract` 的 `imf_phenotype_gwas_plink.txt`）
 > 或 `phe.txt`（FID IID 株型值）读取；协变量 `c.txt`（FID IID 性别等）读取。
@@ -111,16 +112,19 @@ rm -f "${DONE_FILE}"
 echo $$ > "${PID_FILE}"; trap 'rm -f "${PID_FILE}"' EXIT
 
 # 输入/输出占位（由 gwas-pipeline 生成脚本时替换为实际值）
-PREFIX="..."                  # PLINK 前缀（不带扩展名），与上游阶段一致
+PREFIX="..."                  # 输出前缀，输入使用 run.params.json 的 bfile
 PHE_TXT="..."                 # ⚠️ **单列**表型文件：只有值、按 .fam 顺序、无表头
-COVAR_TXT="..."               # 协变量文件（无表头）；不需要时留空
+COVAR_TXT="${RUN_DIR}/out/analysis/02_gemma.tsv"
 TRAIT=""                      # 编排运行：多个获准性状时指定一个确切性状名
-BFILE="${PREFIX}.3.snp"
+# 读取本轮 S0.5 的完整前缀，禁止另拼 .3.snp 或 .wy1.snp。
+BFILE="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["bfile"])' "${RUN_DIR}/run.params.json")"
 ASSOC_PREFIX="$(basename "${PREFIX}")_GWAS"  # 多性状时为每个性状设不同的输出名
 
 VERIFIER="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "${RUN_DIR}/run.params.json")"
 PHE_TXT="$(python "${VERIFIER}" --stage 02_gemma --run-dir "${RUN_DIR}" \
-    --association-input --bfile "${BFILE}" --trait "${TRAIT}" --pheno "${PHE_TXT}")"
+    --association-input --bfile "${BFILE}" --trait "${TRAIT}" --pheno "${PHE_TXT}" \
+    --design-file "${COVAR_TXT}")"
+cd "$(mktemp -d "${RUN_DIR}/out/gemma-XXXXXXXX")"
 GEMMA="$(command -v gemma || find / -maxdepth 4 -name 'gemma*' -type f 2>/dev/null | head -1)"
 
 # ⚠️ -gk 2 也要读表型：.fam 的表型列是 -9 时，不给 -p 会以
@@ -139,7 +143,7 @@ mv "${KFILE}" "output/${ASSOC_PREFIX}.kinship.txt"
 #    但 vg=ve=0、beta=0、se=0、p_wald=nan —— 整份结果是废的，rc 仍为 0）。
 "${GEMMA}" -bfile "${BFILE}" -p "${PHE_TXT}" \
     -k "output/${ASSOC_PREFIX}.kinship.txt" \
-    ${COVAR_TXT:+-c "${COVAR_TXT}"} \
+    -c "${COVAR_TXT}" \
     -lmm 4 -maf 0.05 -miss 0.1 \
     -o "${ASSOC_PREFIX}"
 
@@ -167,6 +171,7 @@ if ! python "${VERIFIER}" \
         --run-dir "${RUN_DIR}" \
         --bfile "${BFILE}" \
         --trait "${TRAIT:-}" --pheno "${PHE_TXT:-}" \
+        --design-file "${COVAR_TXT:-}" \
         --assoc "${RUN_DIR}/out/${ASSOC_PREFIX:-${PREFIX}_GWAS}.assoc.txt"; then
     mkdir -p "$(dirname "${FAILED_FILE}")"
     {
@@ -195,9 +200,9 @@ echo "[DONE] 02_gemma 校验通过"
 | 1 | **GEMMA 结果在 `output/` 目录 & 前缀带 `.`** — `output/.xxx.sXX.txt` 是隐藏文件，处理前先 `ls -a output` | 找不到亲缘/结果文件 |
 | 1.5 | **GEMMA 0.98.5+ 亲缘文件名不带 `.` 前缀** — 形如 `output/{prefix}.kinship.sXX.txt`（`sXX` 为随机后缀），用 `ls output/{prefix}*s*.txt` 取实际文件再重命名 | 依赖转录本的 `mv .xxx.sXX.txt` 写法找不到文件 |
 | 2 | **`-gk 2` 生成的 `.sXX.txt` 文件需重命名**（去掉隐藏前缀与随机后缀） | `-k` 无法指到稳定路径 |
-| 3 | **`-k` 用 GRM（`-gk`）产物，`-c` 是协变量（FID IID+列）** — 两者是不同文件 | 传错文件报解析错误 |
-| 4 | **协变量文件无表头、第一二列是 FID IID** | GEMMA 解析失败或协变量偏移 |
-| 5 | **表型默认读 `.fam` 第 6 列**；用 `-p` 时同样 FID IID pheno 无表头 | 表型全 NA / -9 无数 |
+| 3 | `-k` 用 GRM（`-gk`）产物，`-c` 用本轮核准的设计矩阵 | 传错文件报解析错误 |
+| 4 | `-c` 全数值，按 FAM 排序，含截距，无 ID 或表头 | GEMMA 解析失败或协变量偏移 |
+| 5 | 表型默认读 `.fam` 第 6 列；用 `-p` 时只给单列值 | 表型全 NA / -9 无数 |
 | 5.5 | **`-bfile` 的 fam 无表型时必须显式 `-p`（或把表型写入 fam 第 6 列）** — 实测 `plink --make-bed` 生成的 fam 表型列为 `-9`，GEMMA `-gk` 直接报 `ERROR: Enforce failed for number of analyzed individuals equals 0. in src/param.cpp ProcessCvtPhen`；加 `-p pheno_file`（**单列值**、按 `.fam` 顺序、无表头）即解决 | 亲缘/关联一步都跑不了 |
 | 5.6 | **`-p` 是单列值文件，不是 `FID IID value` 三列** — 实测给三列/两列时 GEMMA **rc=0、不报错**，但 `vg=ve=0、beta=se=0、p_wald` 全 `nan`，整份结果是废的（历史上那份 `gwas_sub_GWAS.assoc.txt` 就是这么坏的：12563 行、p_wald 全 nan、beta 全 0）。门禁的 `assoc.p_valid` / `assoc.beta` 会把这种结果拦下 | 结果全废，但报告显示"跑完了" |
 | 6 | **`-lmm` 需先有 `-k`（或 `-gk` 先算）** | `No relatedness matrix` 报错 |

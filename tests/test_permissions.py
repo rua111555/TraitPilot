@@ -154,3 +154,45 @@ def test_danger_patterns_cover_rm_recursive_variants():
                 "find ~/x -delete", "shred -u ~/x"):
         assert hit(cmd), cmd
     assert not hit("rm ~/x"), "普通 rm 不应命中（危险与否取决于目标）"
+
+
+def test_background_artifacts_are_readable_only_in_the_owning_session(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from skill_agent import tools as tools_mod
+    from webapp.session import WebSession
+
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    task_root = tmp_path / '.skill-agent' / 'tasks'
+    monkeypatch.setattr(tools_mod, 'BG_ROOT', task_root)
+    workspace = tmp_path / 'project'
+    workspace.mkdir()
+    task_id = 'abc123def0'
+    task = task_root / task_id
+    task.mkdir(parents=True)
+    script = task / 'command.sh'
+    script.write_text('echo ready\n')
+    log = task / 'output.log'
+    log.write_text('ready\n')
+    tools = ToolSet(SkillRegistry(workspace), workspace,
+                    permission_model=PermissionModel(restrict_paths=True, roots=[workspace]))
+
+    def read_script():
+        return tools.execute('Read', {'file_path': str(script)})
+
+    assert read_script().is_error
+    cfg = SimpleNamespace(model='test', permission='auto')
+    session = WebSession('owner', cfg, None, None, None)
+    session.register_bg_task({'task_id': task_id, 'log': str(log), 'cmd': 'echo ready'})
+    resumed = WebSession('owner', cfg, None, tools, None)
+    resumed.load_bg_tasks()
+
+    assert 'echo ready' in read_script().content
+    assert 'ready' in tools.execute('TaskOutput', {'task_id': task_id}).content
+    assert tools.execute('Write', {'file_path': str(script), 'content': 'blocked'}).is_error
+    assert script.read_text() == 'echo ready\n'
+    outside = tmp_path / 'outside.log'
+    outside.write_text('outside')
+    log.unlink()
+    log.symlink_to(outside)
+    assert tools.execute('TaskOutput', {'task_id': task_id}).is_error

@@ -39,7 +39,10 @@ WGS（`skills/wgs-expressive-pipeline/scripts/stage_verify.py`）与 GWAS
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 
@@ -103,6 +106,9 @@ class Report:
         self.run_dir = run_dir
         self.checks: list[Check] = []
         self.missing_tools: set[str] = set()
+        self.incomplete_checks: list[str] = []
+        self.genotype_qc: dict = {}
+        self.verified_vcfs: dict = {}
         # 本阶段观测到的每样本 reads 数，落进 .verify/*.json 供**下一阶段**做守恒比较。
         # 必须真的写出来：早期版本里 Stage 2 会读 prev["read_totals"]，但没有任何地方
         # 写过这个键 —— 那条守恒检查于是永远静默跳过（声称存在、从不生效）。
@@ -125,6 +131,11 @@ class Report:
 
     def skip(self, name, why, level="hard"):
         return self.add(name, level, True, why, skipped=True)
+
+    def incomplete(self, name, detail):
+        """A missing measurement blocks advancement even if other checks passed."""
+        self.incomplete_checks.append(name)
+        return self.add(name, "hard", False, detail)
 
     def need_tool(self, name, purpose):
         """工具缺失时登记为**硬性失败**，而不是跳过。
@@ -157,11 +168,37 @@ class Report:
     def blocked(self):
         return bool(self.hard_failures)
 
+    def notify_learning(self):
+        destination = os.environ.get("TRAITPILOT_VERIFY_EVENTS")
+        if not destination:
+            return
+        try:
+            from verification_events import check_events
+            events = check_events(self)
+            if not events:
+                return
+            path = Path(destination)
+            if path.parent.name != ".skill-agent" or not path.name.startswith("verify-"):
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            identity = f"{os.path.realpath(self.run_dir)}\0{self.stage}"
+            record = {"scope": hashlib.sha256(identity.encode()).hexdigest(), "checks": events}
+            flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record) + "\n")
+        except (ImportError, OSError, ValueError, TypeError):
+            return
+
     def as_dict(self):
         return {
             "stage": self.stage,
             "run_dir": self.run_dir,
             "pass": not self.blocked,
+            "status": ("INCOMPLETE" if self.incomplete_checks or self.missing_tools
+                       else "FAIL" if self.blocked else "PASS"),
+            "incomplete_checks": list(self.incomplete_checks),
+            **({"genotype_qc": self.genotype_qc} if self.genotype_qc else {}),
+            **({"verified_vcfs": self.verified_vcfs} if self.verified_vcfs else {}),
             "missing_tools": sorted(self.missing_tools),
             "hard_failures": [c.name for c in self.hard_failures],
             "warnings": [c.name for c in self.warnings],
@@ -175,6 +212,8 @@ class Report:
     def render(self):
         lines = [f"\n========== 阶段校验 {self.stage} =========="]
         lines += [c.render() for c in self.checks]
+        if self.incomplete_checks:
+            lines.append(f"⛔ INCOMPLETE，以下检查未完成，须重验：{', '.join(self.incomplete_checks)}")
         if self.missing_tools:
             # 与环境相关的失败单独点出来：让人一眼看出"该装工具"而不是"该查数据"，
             # 免得在一个纯环境问题上翻日志找数据线索

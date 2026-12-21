@@ -25,8 +25,8 @@ allowed-tools:
 
 | 来源 | 说明 |
 |------|------|
-| `{prefix}.ped` / `.map` | S0 转换结果（`plink --file`） |
-| `{prefix}.bed` / `.bim` / `.fam` | 已存在的二进制格式（`plink --bfile`） |
+| `{prefix}.ped` / `.map` | 仅旧版外部纯 GT 数据可使用 |
+| `{prefix}.bed` / `.bim` / `.fam` | S0 核验通过的二进制格式或独立外部数据（`plink --bfile`） |
 
 ## 输出
 
@@ -35,6 +35,15 @@ allowed-tools:
 | `plink.missing` / `plink.frq` 等 | QC 报告（缺失率、MAF 分布） |
 | `{prefix}.wy1.snp.{bed,bim,fam}` | **过滤后** bfile（关联分析输入） |
 | `{prefix}.LDdecay.vcf` + `.pld` | 可选：LD 衰减输入 VCF 与统计结果 |
+
+## 输入质量
+
+有 VCF 的项目必须通过 S0 的逐分型核对，恢复任务时重新检查报告与文件身份。读取
+`genotype_qc.vcf.by_sample`，说明零深度、低深度、低 GQ 和缺测的分布。按实际分析集重新计算缺失率、MAF、HWE。
+不可沿用掩蔽前的频率、QC、亲缘矩阵、主成分或关联结果。
+过滤前后对同一分析样本集运行 PLINK 缺失率、HWE 和杂合度，使用 `qc_diagnostics` 汇报按染色体的有效检验数、低 P 位点及杂合子偏离方向。
+过滤前偏离达到 10% 或发现样本异常时，将 `qc_review_required` 带入阶段审批。按覆盖、批次、PCA 分层和亲缘结果检查原因，禁止仅为匹配预期位点数而放宽 HWE。
+样本缺失率 ≥10% 或超出 3×IQR 上界、近交系数超出 3×IQR 范围时列出 FID/IID。诊断触发复核，样本移除必须有明确依据和新审批。外部 PLINK 无法证明原始深度质量，须单列该限制。
 
 ## 过滤条件（默认，取自实际项目）
 
@@ -54,14 +63,14 @@ allowed-tools:
 ### 1. 缺失率检查（查看数据集缺失率）
 
 ```bash
-nohup plink --file cohort --missing > plink_missing.log 2>&1 &
+nohup plink --bfile cohort --missing > plink_missing.log 2>&1 &
 # 产出 plink.lmiss（位点级）/ plink.imiss（个体级）
 ```
 
 ### 2. 最小等位基因频率检查
 
 ```bash
-nohup plink --file cohort --freq --out MAF_check > MAF_check.log 2>&1 &
+nohup plink --bfile cohort --freq --out MAF_check > MAF_check.log 2>&1 &
 # 产出 MAF_check.frq；用 R 画 MAF 分布直方图确认阈值
 ```
 
@@ -72,13 +81,13 @@ nohup plink --file cohort --freq --out MAF_check > MAF_check.log 2>&1 &
 ### 3. Hardy-Weinberg 检查（可选）
 
 ```bash
-plink --file cohort --hardy --out hwe_check
+plink --bfile cohort --hardy --out hwe_check
 ```
 
 ### 4. 过滤并生成 bed
 
 ```bash
-plink --file cohort -geno 0.2 -maf 0.01 -hwe 0.000001 --make-bed --out cohort.wy1.snp
+plink --bfile cohort -geno 0.2 -maf 0.01 -hwe 0.000001 --make-bed --out cohort.wy1.snp
 ```
 
 ### 5. 过滤后复检（确认过滤效果）
@@ -131,25 +140,45 @@ PLINK="$(command -v plink || { echo "✗ 找不到 plink —— 请激活 conda 
 
 # 输入/输出占位（由 gwas-pipeline 生成脚本时替换为实际值）
 PREFIX="..."                    # 上游（S0）产出的 PLINK 前缀，不带扩展名
-PED_NAME="${PREFIX}"            # 无扩展名；--file 会找 ${PED_NAME}.ped/.map
+PED_NAME="${PREFIX}"            # 保留旧变量名，默认读取核验过的 bfile
 OUT_BFILE="${PREFIX}.wy1.snp"   # 过滤后的 bfile（下游 --bfile 的输入）
-PHENO_KEEP=""                   # S0.2 对齐产出的 keep.txt；**没跑对齐就留空**（默认空）
+PHENO_KEEP=""                   # 可显式指定已确认的分析名单
+if [ -z "${PHENO_KEEP}" ] && [ -f "${RUN_DIR}/pheno_align/keep.txt" ]; then
+    PHENO_KEEP="${RUN_DIR}/pheno_align/keep.txt"
+fi
 
 # 过滤阈值：**同一份声明**既喂给 plink，也喂给门禁 —— 门禁拿它证明参数真的生效。
 GENO=0.2; MAF=0.01; HWE=0.000001
 
-# ─── 过滤前 QC（看分布、选阈值）───
-${PLINK} --file "${PED_NAME}" --missing --freq --out "${PREFIX}.pre"
+# ─── 上游质量报告与输入文件身份 ───
+verifier_path="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "${RUN_DIR}/run.params.json" || true)"
+if ! python "$verifier_path" --stage 00.5_qc_filter --run-dir "${RUN_DIR}" --input-bfile "${PREFIX}" --conversion-status; then
+    mkdir -p "$(dirname "${FAILED_FILE}")"
+    echo "stage=00.5_qc_filter reason=S0 分型质量未核验或输入已变化" > "${FAILED_FILE}"
+    exit 1
+fi
+input_args=(--bfile "${PREFIX}")
+if [ ! -f "${PREFIX}.bed" ] && [ -s "${PREFIX}.ped" ]; then
+    input_args=(--file "${PREFIX}")
+fi
+
+# 过滤前与过滤后使用同一分析样本集。
+PRE_QC_PREFIX="${PREFIX}.pre"
+keep_args=()
+if [ -n "${PHENO_KEEP}" ]; then
+    keep_args=(--keep "${PHENO_KEEP}")
+fi
+"${PLINK}" "${input_args[@]}" ${keep_args[@]+"${keep_args[@]}"} --missing --freq --hardy --het --out "${PRE_QC_PREFIX}"
 
 # ─── 过滤 ───
 # ⚠️ 有 keep.txt 就先 `--keep` 把分析集固定下来：S0.2 对齐决定"谁有表型"，
 #    后面所有阶段都只在这批人上做。没有 keep.txt 时保持原行为（不做样本子集）。
 if [ -n "${PHENO_KEEP}" ] && [ -f "${PHENO_KEEP}" ]; then
-    ${PLINK} --file "${PED_NAME}" --keep "${PHENO_KEEP}" \
+    "${PLINK}" "${input_args[@]}" --keep "${PHENO_KEEP}" \
         -geno "${GENO}" -maf "${MAF}" -hwe "${HWE}" \
         --make-bed --out "${OUT_BFILE}"
 else
-    ${PLINK} --file "${PED_NAME}" -geno "${GENO}" -maf "${MAF}" -hwe "${HWE}" \
+    "${PLINK}" "${input_args[@]}" -geno "${GENO}" -maf "${MAF}" -hwe "${HWE}" \
         --make-bed --out "${OUT_BFILE}"
 fi
 
@@ -159,7 +188,7 @@ fi
 #    （.frq 的 min(MAF)、.lmiss 的 max(F_MISS)、.hwe 的 min(P)）—— 只有它能证明
 #    -maf/-geno/-hwe 真的生效了。一趟跑三个分析，成本约一遍 .bed 扫描。
 QC_PREFIX="${OUT_BFILE}.qc"
-${PLINK} --bfile "${OUT_BFILE}" --freq --missing --hardy --out "${QC_PREFIX}"
+${PLINK} --bfile "${OUT_BFILE}" --freq --missing --hardy --het --out "${QC_PREFIX}"
 
 # ─── 阶段收尾：先校验，再决定写哪个标记 ───
 # 定位校验器：由 gwas-pipeline 生成脚本时写进 run.params.json 的 verifier_path
@@ -184,7 +213,7 @@ if ! python "${VERIFIER}" \
         --run-dir "${RUN_DIR}" \
         --prefix "${OUT_BFILE}" \
         --input-bfile "${PED_NAME}" \
-        --qc-prefix "${QC_PREFIX}" \
+        --qc-prefix "${QC_PREFIX}" --pre-qc-prefix "${PRE_QC_PREFIX:-}" \
         --maf "${MAF}" --geno "${GENO}" --hwe "${HWE}" \
         --keep-file "${PHENO_KEEP:-}"; then
     mkdir -p "$(dirname "${FAILED_FILE}")"

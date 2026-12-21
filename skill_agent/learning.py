@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
+import os
 import re
 import shlex
 import shutil
@@ -11,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -24,6 +27,27 @@ DIAGNOSTICS = (
     ("data-shape", r"(?:Key|Index|Value|Type)Error:", "用小输入核对字段、类型和边界条件。"),
 )
 TIPS = {kind: tip for kind, _, tip in DIAGNOSTICS}
+CHECK_TIPS = {
+    "design": "按当前方案重建模型输入，核对样本、固定效应、PC 和方法，方案变更请另建目录。",
+    "comparison": "逐项列出与论文的差异；缺失资料只作部分对照，禁止补造协变量。",
+    "imputation": "核实协变量缺失和填补依据，填补值不能当作论文的实测记录。",
+    "cohort": "逐一核对 FID/IID、批准的 keep 名单和实际全队列；不能只比人数。",
+    "zero-depth": "回到原始 VCF，按样本屏蔽 DP=0，重建索引并重新校验。",
+    "quality": "分别核对 DP/GQ 的可测范围与低质量比例，不把缺测当达标。",
+    "genotypes": "核对 VCF 有效分型、零深度掩蔽和 BED 转换，避免只看位点数。",
+    "scan-timeout": "校验超时不代表数据坏；先检查资源并单独重验，禁止据此推进或直接重跑上游。",
+    "incomplete": "先补齐未完成的检查并重验，不能仅凭退出码或 .done 放行。",
+    "index": "核对数据和索引是否配套，重建后复核区间与全量覆盖。",
+    "provenance": "核对本轮文件、名单、报告和完成标记，从最早失效阶段恢复。",
+    "hwe": "复核过滤前后 HWE 分布、杂合度方向和群体结构，不自动放宽阈值。",
+    "outliers": "核对极值的原始记录、量纲与样本映射，未经确认不得删样。",
+    "relatedness": "检查近亲样本和亲缘矩阵，必要时另做敏感性分析，不自动剔除。",
+    "heritability": "核对本轮遗传力输入、获准性状和对应表型文件。",
+    "fit": "核对模型输入顺序、协变量与 P 值列，排除常量或无效拟合。",
+    "union": "按性状核对全部已运行模型、P 值列和阈值，重算显著位点并集。",
+    "annotation": "用相同组装的原始 GFF 核对窗口相交和跨界基因，缺注释不能判无基因。",
+}
+TIPS.update({"check-" + code: tip for code, tip in CHECK_TIPS.items()})
 TIPS.update(timeout="检查耗时和资源需求，长任务可改用后台运行。", runtime="查看失败日志，修正后用同一调用核验。",
             edit_match="重新读取文件，用当前版本中唯一匹配的文本定位修改。",
             file_io="核对目标文件、父目录和可写空间。", launch="检查任务启动日志和 PID 文件。",
@@ -78,7 +102,8 @@ class ErrorLearning:
 
     def snapshot(self, cwd, command, backend, permissions, repair=""):
         attempt = {"invocation": digest(f"{cwd}\0{backend}\0{command}".encode()), "target": "",
-                   "revision": "", "previous": None, "project": digest(str(self.project).encode())}
+                   "revision": "", "previous": None, "project": digest(str(self.project).encode()),
+                   "events": uuid.uuid4().hex}
         try:
             words = shlex.split(command)
             if len(words) < 2 or re.search(r"[;&|<>`$*?\[\n]", command):
@@ -123,13 +148,64 @@ class ErrorLearning:
     def _target(self, path):
         return digest(str(path.relative_to(self.project)).encode())
 
+    def environment(self, attempt):
+        path = self.path.parent / f"verify-{attempt['events']}.jsonl"
+        return {**os.environ, "TRAITPILOT_VERIFY_EVENTS": str(path)}
+
+    def _events(self, attempt):
+        token = attempt.get("events")
+        if not isinstance(token, str) or not re.fullmatch("[a-f0-9]{32}", token):
+            return []
+        path = self.path.parent / f"verify-{token}.jsonl"
+        events = []
+        try:
+            if not path.is_file() or path.is_symlink():
+                return []
+            with path.open("rb") as stream:
+                lines = stream.read(65536).splitlines()
+            path.unlink()
+            for line in lines:
+                record = json.loads(line)
+                scope = record["scope"]
+                if not re.fullmatch("[a-f0-9]{64}", scope):
+                    continue
+                for code, status in record["checks"].items():
+                    if code in CHECK_TIPS and status in ("pass", "fail", "review"):
+                        events.append((scope, "check-" + code, status))
+        except (OSError, TypeError, ValueError, AttributeError, KeyError, RecursionError):
+            pass
+        return events
+
+    @staticmethod
+    def _record_checks(db, events, attempt, exit_code):
+        notes = []
+        for scope, kind, status in events:
+            if status == "pass":
+                if exit_code == 0 and db.execute(
+                        "UPDATE lessons SET recoveries=recoveries+1,revision='' "
+                        "WHERE invocation=? AND kind=? AND checker='stage' AND revision='open'",
+                        (scope, kind)).rowcount:
+                    notes.append(f"同一运行目录和阶段已通过复核：{kind}。")
+                continue
+            db.execute("""INSERT INTO lessons(invocation,target,kind,failures,revision,generation,seen,script,checker,signature)
+                       VALUES (?,?,?,1,'open',1,?,'阶段校验','stage',?) ON CONFLICT(invocation,kind,signature)
+                       DO UPDATE SET failures=failures+1,revision='open',generation=generation+1,seen=excluded.seen""",
+                       (scope, attempt["target"], kind, time.time(), status))
+            label = "需复核" if status == "review" else "校验失败"
+            notes.append(f"{label}（{kind}）：{TIPS[kind]}")
+        return "\n".join(notes)
+
     def observe(self, attempt, kind=None, job=None, exit_code=None, signal=""):
-        if not kind and not attempt.get("previous"):
+        events = self._events(attempt)
+        if not kind and not attempt.get("previous") and not events:
             return ""
         try:
             with self._db() as db:
                 if job and not db.execute("INSERT OR IGNORE INTO deliveries VALUES (?)", (job,)).rowcount:
                     return ""
+                notes = self._record_checks(db, events, attempt, exit_code)
+                if any(status == "fail" for _, _, status in events) or (not kind and not attempt.get("previous")):
+                    return notes
                 if kind:
                     db.execute("""INSERT INTO lessons(invocation,target,kind,failures,revision,generation,seen,script,last_exit,checker,signature)
                         VALUES (?,?,?,1,?,1,?,?,?,?,?) ON CONFLICT(invocation,kind,signature) DO UPDATE SET
@@ -139,7 +215,7 @@ class ErrorLearning:
                                 attempt.get("script"), exit_code, attempt.get("checker"), signal))
                     row = db.execute("SELECT id,failures,repair FROM lessons WHERE invocation=? AND kind=? AND signature=?",
                                      (attempt["invocation"], kind, signal)).fetchone()
-                    return f"已记录错误 #{row['id']}（{kind}，第 {row['failures']} 次）。{TIPS[kind]}" + self._prior(row)
+                    return (notes + "\n" if notes else "") + f"已记录错误 #{row['id']}（{kind}，第 {row['failures']} 次）。{TIPS[kind]}" + self._prior(row)
                 different = int(bool(attempt.get("changed")))
                 updated = db.execute("UPDATE lessons SET recoveries=recoveries+?, revision='', "
                                      "repair=CASE WHEN ? THEN ? ELSE repair END "
@@ -148,7 +224,8 @@ class ErrorLearning:
                                      (different, different, attempt.get("repair", ""), *attempt["previous"],
                                       attempt["invocation"], attempt["invocation"])).rowcount
                 if updated and different:
-                    return "已记录修订后的脚本在相同调用下退出码为 0；产物仍需单独验证。"
+                    return (notes + "\n" if notes else "") + "已记录修订后的脚本在相同调用下退出码为 0；产物仍需单独验证。"
+                return notes
         except (OSError, sqlite3.Error) as exc:
             logging.getLogger(__name__).warning("Cannot save error learning: %s", type(exc).__name__)
         return ""
@@ -223,15 +300,33 @@ class ErrorLearning:
             pass
         return "", notes
 
-    def prevention(self):
+    def prevention(self, skill=None):
         if not self.path.is_file():
+            return ""
+        relevant = {
+            "gwas-pheno-align": {"cohort", "outliers", "imputation"},
+            "gwas-qc-filter": {"hwe", "outliers", "cohort", "provenance"},
+            "gwas-kinship-pca": {"relatedness", "cohort", "provenance"},
+            "gwas-heritability": {"heritability", "design", "imputation"},
+            "gwas-mvp": {"design", "comparison", "fit", "imputation"},
+            "gwas-gemma": {"design", "comparison", "fit", "imputation"},
+            "gwas-visualization": {"union", "comparison", "fit"},
+            "gwas-ld-block": {"annotation", "union"},
+            "gwas-pipeline": set(CHECK_TIPS),
+        }
+        if skill and (skill.startswith("wgs-") or skill == "gwas-format-convert"):
+            relevant[skill] = {"quality", "zero-depth", "genotypes", "scan-timeout", "incomplete",
+                               "cohort", "index", "provenance"}
+        if skill and skill not in relevant:
             return ""
         try:
             with self._db() as db:
                 rows = db.execute("SELECT kind,SUM(failures) AS n FROM lessons GROUP BY kind "
-                                  "ORDER BY n DESC, MAX(seen) DESC LIMIT 3")
+                                  "ORDER BY n DESC, MAX(seen) DESC")
+                selected = [row for row in rows if row["kind"] in TIPS and
+                            (not skill or row["kind"].removeprefix("check-") in relevant[skill])]
                 return "\n".join(f"- {TIPS[row['kind']]}（本项目曾遇到 {row['n']} 次）"
-                                 for row in rows if row["kind"] in TIPS)
+                                 for row in selected[:3])
         except (OSError, sqlite3.Error):
             return ""
 
@@ -248,6 +343,11 @@ class ErrorLearning:
             return "暂时无法读取本项目的错误记录。"
         lines = []
         for row in rows:
+            if row["checker"] == "stage":
+                label = "需复核" if row["signature"] == "review" else "校验失败"
+                lines.append(f"#{row['id']} 阶段校验 · {row['kind']}：{label} {row['failures']} 次，"
+                             f"同阶段复核通过 {row['recoveries']} 次。{TIPS.get(row['kind'], '')}")
+                continue
             code = f"，退出码 {row['last_exit']}" if row["last_exit"] is not None else ""
             signal = (" · " + row["signature"]) if row["signature"] else ""
             lines.append(f"#{row['id']} {row['script'] or 'Bash'} · {row['kind']}{signal}：失败 {row['failures']} 次{code}，"

@@ -98,10 +98,15 @@ sk_ensure_ld_path() {
 
   local base; base="$(sk_conda_base)" || return 0
   [ -e "$base/lib/libstdc++.so.6" ] || return 0
-  case ":$LD_LIBRARY_PATH:" in
-    *":$base/lib:"*) : ;;                       # 已在前插位置则不动
-    *) export LD_LIBRARY_PATH="$base/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
-  esac
+  # ⚠ 只有 conda/lib 排在 LD_LIBRARY_PATH 的**最前**才能遮蔽旧系统库。
+  #   旧实现用 `case ":$LD_LIBRARY_PATH:" in *":$base/lib:"*` 判「任意位置已存在」，
+  #   本机 LD_LIBRARY_PATH 以 /usr/lib64 开头、conda/lib 却在第 5 段 → 判为「已前插」
+  #   直接返回，loader 仍解析 /usr/lib64/libstdc++.so.6(3.4.26) → LDBlockShow 报
+  #   `GLIBCXX_3.4.29 not found` 并以 rc=127 静默退出（阶段日志只剩 "start"）。
+  #   改判「第一段是否已是 conda/lib」，既真正前插、又保持幂等（不重复堆叠）。
+  local first="${LD_LIBRARY_PATH%%:*}"
+  [ "$first" = "$base/lib" ] && return 0
+  export LD_LIBRARY_PATH="$base/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 }
 
 # ── 数据根目录（通用：由环境变量提供，缺省 $HOME） ─────────────────────────

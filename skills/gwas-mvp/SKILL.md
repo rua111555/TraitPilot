@@ -7,6 +7,7 @@ description: >
   threshold-based P cutoff, and emits per-method per-trait CSV results. Stage 3 of
   the GWAS pipeline. Called by the orchestration skill (gwas-pipeline).
   当用户提到 rMVP、MVP、GLM、MLM、FarmCPU、多方法关联、关联分析 R 包 — match this skill.
+disable-model-invocation: false
 allowed-tools:
   - Read
   - Write
@@ -54,9 +55,8 @@ allowed-tools:
 ```r
 library(rMVP)
 MVP.Data(fileBed = "cohort.3.snp",
-         filePhe = NULL,       # 交互选择表型；脚本化请给值 filePhe="phe.txt"
+         filePhe = "phe.txt",
          fileKin = TRUE,       # 计算亲缘矩阵
-         filePC  = TRUE,       # 计算主成分
          out     = "mvp.fm")
 ```
 
@@ -67,12 +67,12 @@ genotype <- attach.big.matrix("mvp.fm.geno.desc")
 phenotype <- read.delim("phe.txt", check.names = FALSE, colClasses = c(Taxa = "character"))
 map <- read.table("mvp.fm.geno.map", head = TRUE)      # SNP CHROM POS
 Kinship <- attach.big.matrix("mvp.fm.kin.desc")
-covar <- read.table("c.txt", head = TRUE)              # 第一列个体ID
-Covariates <- model.matrix(~as.factor(sex), data = covar)   # 性别作为固定效应
-Covariates_PC <- bigmemory::as.matrix(attach.big.matrix("mvp.fm.pc.desc"))
+covar <- read.delim("out/analysis/03_mvp.tsv", check.names = FALSE, colClasses = c(Taxa = "character"))
+stopifnot(identical(phenotype$Taxa, covar$Taxa))
+Covariates <- if (ncol(covar) > 1) as.matrix(covar[, -1, drop = FALSE]) else NULL
 ```
 
-> `model.matrix` 把分类协变量转成 0/1 哑变量；连续协变量直接列即可。
+> 编排时直接用 `scripts/association.R`。分类变量先按已确认的编码转换；设计矩阵已按 `.fam` 顺序纳入固定效应及方案规定的 S1 主成分，不再传 `nPC.*`。`heritability.pcs` 仅用于遗传力。
 
 ### 3. 单性状多方法关联（MVP）
 
@@ -85,7 +85,6 @@ imMVP <- MVP(
   CV.GLM    = Covariates,     # GLM 协变量
   CV.MLM    = Covariates,     # MLM 协变量
   CV.FarmCPU = Covariates,    # FarmCPU 协变量
-  nPC.GLM = 3, nPC.MLM = 3, nPC.FarmCPU = 3,
   ncpus = 4,                  # 线程数（⚠ 当前 rMVP 版本无 priority 参数，用 ncpus）
   vc.method = "BRENT",        # 方差分量估计
   method.bin = "static",
@@ -104,7 +103,6 @@ for (trait_col in 2:ncol(phenotype)) {
     map  = map,
     K    = Kinship,
     CV.GLM = Covariates, CV.MLM = Covariates, CV.FarmCPU = Covariates,
-    nPC.GLM = 3, nPC.MLM = 3, nPC.FarmCPU = 3,
     ncpus = 4,
     vc.method = "BRENT",
     maxLoop = 10,
@@ -136,22 +134,22 @@ rm -f "${DONE_FILE}"
 echo $$ > "${PID_FILE}"; trap 'rm -f "${PID_FILE}"' EXIT
 
 # 输入/输出占位（由 gwas-pipeline 生成脚本时替换为实际值）
-PREFIX="..."                  # PLINK 前缀（不带扩展名），与上游阶段一致
+# 使用本轮 S0.5 的完整前缀，禁止拼接或猜测历史后缀。
+PREFIX="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["bfile"])' "${RUN_DIR}/run.params.json")"
 TRAIT=""                      # 可指定一个获准性状。编排运行留空时分析所有获准性状
-METHODS="GLM,MLM,FarmCPU"     # 要跑的方法
-MAP_TXT="..."                 # 位点表（rMVP 的 *.geno.map；没有就留空）
+MAP_TXT="${PREFIX}.bim"
 PHE_TXT="..."                 # 表型文件（tab 分隔 + 表头；第一列样本 ID）
-C_TXT="..."                   # 协变量文件（第一列样本 ID）
+C_TXT="${RUN_DIR}/out/analysis/03_mvp.tsv"
 
 VERIFIER="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "${RUN_DIR}/run.params.json")"
 PHE_TXT="$(python "${VERIFIER}" --stage 03_mvp --run-dir "${RUN_DIR}" \
-    --association-input --bfile "${PREFIX}" --trait "${TRAIT}" --pheno "${PHE_TXT}")"
+    --association-input --bfile "${PREFIX}" --trait "${TRAIT}" --pheno "${PHE_TXT}" \
+    --design-file "${C_TXT}")"
+METHODS="$(python -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))["models"]))' "${RUN_DIR}/out/analysis/03_mvp.json")"
 
-# R 脚本：MVP.Data → MVP() 循环；见上文「核心流程」
-Rscript mvp_assoc.R "${PREFIX}" "${PHE_TXT}" "${C_TXT}"
-
-# 结果聚合：每性状每方法 CSV = {trait}.{method}.csv，统一拷到 out/
-cp *.{GLM,MLM,FarmCPU}.csv "${RUN_DIR}/out/" 2>/dev/null || true
+THREADS="$(python -c 'import json,sys; print(json.load(open(sys.argv[1])).get("threads") or 1)' "${RUN_DIR}/run.params.json")"
+"${RMVP_RSCRIPT:-Rscript}" "$(dirname "${VERIFIER}")/../../gwas-mvp/scripts/association.R" \
+    "${PREFIX}" "${PHE_TXT}" "${C_TXT}" "${METHODS}" "${RUN_DIR}/out" "${THREADS}"
 
 # ─── 阶段收尾：先校验，再决定写哪个标记 ───
 # 定位校验器：由 gwas-pipeline 生成脚本时写进 run.params.json 的 verifier_path
@@ -177,6 +175,7 @@ if ! python "${VERIFIER}" \
         --trait "${TRAIT}" \
         --bfile "${PREFIX}" --pheno "${PHE_TXT:-}" \
         --methods "${METHODS}" \
+        --design-file "${C_TXT:-}" \
         --csv-dir "${RUN_DIR}/out" \
         --map "${MAP_TXT:-}"; then
     mkdir -p "$(dirname "${FAILED_FILE}")"

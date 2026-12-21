@@ -1,6 +1,7 @@
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -157,3 +158,92 @@ def test_background_repairs_require_an_actual_completed_rerun(tmp_path, monkeypa
     assert not tools.learning.background(fixed, "exit:0", root)
     after, = tools.learning.rows()
     assert after["repair"] == "补全循环结束标记" and after["recoveries"] == 1
+
+
+def test_successful_alignment_review_reaches_next_turn_without_raw_data(tmp_path):
+    align = Path(__file__).resolve().parents[1] / "skills/gwas-pheno-align/scripts/pheno_align.py"
+    (tmp_path / "input.fam").write_text("".join(f"F{index} private{index} 0 0 0 -9\n" for index in range(5)))
+    (tmp_path / "data.csv").write_text("Taxa,IMF\n" + "".join(
+        f"private{index},{value}\n" for index, value in enumerate([2, 2, 2, 2, 11.5881])))
+    command = (f'python "{align}" analyze --pheno data.csv --geno input.fam --id-col Taxa '
+               '--traits IMF --outdir aligned > stage.log 2>&1')
+    off = agent(tmp_path, error_learning=False)
+    assert not off.tools.execute("Bash", {"command": command}).is_error
+    assert not (tmp_path / ".skill-agent/learning.sqlite3").exists()
+    tools = agent(tmp_path).tools
+    result = tools.execute("Bash", {"command": command})
+    assert not result.is_error and "需复核" in result.content and "不得删样" in result.content
+    assert "private4" in (tmp_path / "aligned/keep.txt").read_text()
+    fresh = agent(tmp_path)
+    row, = fresh.tools.learning.rows()
+    assert row["kind"] == "check-outliers" and row["signature"] == "review"
+    assert "private4" not in str(dict(row)) and "11.5881" not in str(dict(row))
+    assert "极值" in fresh.tools.learning.prevention()
+    assert "极值" in fresh.tools.learning.prevention("gwas-pheno-align")
+    assert "极值" not in fresh.tools.learning.prevention("gwas-mvp")
+    assert "需复核" in fresh.answer("/lessons") and "校验失败" not in fresh.answer("/lessons")
+    assert not list((tmp_path / ".skill-agent").glob("verify-*.jsonl"))
+
+
+def test_verification_repair_needs_same_run_stage_and_positive_check(tmp_path):
+    shared = Path(__file__).resolve().parents[1] / "skills/_shared"
+    job = tmp_path / "stage.py"
+    job.write_text(f"import sys\nsys.path.insert(0, {str(shared)!r})\n"
+                   "from verify_core import Report\n"
+                   "stage, root, name, outcome = sys.argv[1:]\n"
+                   "report = Report(stage, root)\n"
+                   "report.add(name, 'hard', outcome == 'ok', 'sensitive input')\n"
+                   "report.notify_learning()\nsys.exit(int(report.blocked))\n")
+    tools = agent(tmp_path).tools
+    bad = tools.execute("Bash", {"command": "python stage.py filtering run1 snp.dp_zero bad"})
+    assert bad.is_error and "屏蔽 DP=0" in bad.content
+    for command in ["true", "python stage.py filtering run2 snp.dp_zero ok",
+                    "python stage.py joint run1 snp.dp_zero ok", "python stage.py filtering run1 snp.index ok"]:
+        assert not tools.execute("Bash", {"command": command}).is_error
+    row, = tools.learning.rows()
+    assert row["recoveries"] == 0 and "sensitive" not in tools.learning.describe()
+    fixed = tools.execute("Bash", {"command": "python stage.py filtering run1 snp.dp_zero ok"})
+    assert "已通过复核" in fixed.content
+    row, = tools.learning.rows()
+    assert row["recoveries"] == 1
+
+
+def test_background_stage_events_are_deduplicated_and_not_mistaken_for_script_errors(tmp_path, monkeypatch):
+    from skill_agent import tools as tools_mod
+
+    monkeypatch.setattr(tools_mod, "BG_ROOT", tmp_path / "tasks")
+    tools = agent(tmp_path).tools
+    jobs = []
+    tools.on_bg_start = jobs.append
+    verify = Path(__file__).resolve().parents[1] / "skills/gwas-pipeline/scripts/gwas_verify.py"
+    (tmp_path / "run.params.json").write_text('{"significance_sources":[]}')
+    command = f'python "{verify}" --run-dir . --stage 04_visualize --summarize-results > report.json'
+    assert not tools.execute("Bash", {"command": command, "background": True}).is_error
+    task, = jobs
+    exit_file = Path(task["exit_file"])
+    deadline = time.monotonic() + 5
+    while not (exit_file.exists() and exit_file.read_text().strip()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert exit_file.read_text().strip() == "1"
+    assert "并集" in tools.learning.background(task, "exit:1", tools_mod.BG_ROOT)
+    assert not tools.learning.background(task, "exit:1", tools_mod.BG_ROOT)
+    row, = tools.learning.rows()
+    assert row["kind"] == "check-union" and row["failures"] == 1
+
+
+def test_cli_collects_completed_verification_once(tmp_path, monkeypatch):
+    from skill_agent import tools as tools_mod
+
+    monkeypatch.setattr(tools_mod, "BG_ROOT", tmp_path / "tasks")
+    client = agent(tmp_path)
+    verify = Path(__file__).resolve().parents[1] / "skills/gwas-pipeline/scripts/gwas_verify.py"
+    command = f'python "{verify}" --run-dir . --stage 04_visualize --summarize-results'
+    task = client.tools.execute("Bash", {"command": command, "background": True})
+    exit_file = Path(task.meta["exit_file"])
+    deadline = time.monotonic() + 5
+    while not (exit_file.exists() and exit_file.read_text().strip()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "check-union" in client.learned_errors()
+    client.tools.begin_turn()
+    row, = client.tools.learning.rows()
+    assert row["failures"] == 1

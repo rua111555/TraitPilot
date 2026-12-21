@@ -25,7 +25,7 @@ allowed-tools:
 
 | 阶段 | 子 Skill | 功能 |
 |:----:|----------|------|
-| S0 | `gwas-format-convert` | VCF → PLINK（vcftools `--plink` / plink `--vcf --make-bed`） |
+| S0 | `gwas-format-convert` | VCF → 按样本屏蔽 DP=0 → PLINK BED → 核对分型质量 |
 | **S0.2** | `gwas-pheno-align` | **表型 ↔ 基因型样本对齐**：分档匹配、差异落盘、三种下游格式、**强制用户确认** |
 | S0.5 | `gwas-qc-filter` | 缺失率/MAF/HWE 检查与过滤（`-geno -maf -hwe`）；可选全基因组 LD 衰减（PopLDdecay） |
 | S1 | `gwas-kinship-pca` | GCTA GRM → 亲缘热图 + PCA → 群体结构协变量 |
@@ -37,10 +37,16 @@ allowed-tools:
 
 ## 核心流程
 
+**开工先区分分析目的。** 新任务在 `run.params.json` 写入 `analysis_plan`，示例见 usage-guide。没有指定论文复现时按独立分析准备；用户要求两套时分开建运行目录，分别确认方案并汇报。旧报告没有方案证据时不可追认复现。不要为了接近论文命中数而删样、追加模型或调阈值。
+
+- `independent` 主分析保留所有符合事先条件的样本；极值先查来源和单位。另做子集对照用 `role=sensitivity`，写清原因，需遵守原样本审批。样本集变动后重做受影响的 QC、GRM、PCA、遗传力和关联。
+- `replication` 将论文要求写入 `paper`，本轮真正可用的变量、PC 和模型写在外层。性别、体重等固定效应与 PC 分开；缺少个体记录时如实列缺项，不猜测、不填造。人数相同或历史名单都不能证明是论文队列。
+- S2/S3 模板必须用 `--association-input --design-file`，运行前展示差异，收尾核对 `analysis_design`；S4 同时列出 `analysis_designs` 和各模型实际阈值。`partial` 只作部分对照，`design_matched` 仅表示已登记的设计项一致，均不能据此宣布复现成功。复现结果另按相同参考组装、等位基因、效应方向和指定检验逐位点比较。
+
 ```
 /gwas-pipeline --vcf COHORT.new.snp.filter.vcf.gz --prefix cohort \
                --pheno phe.txt --covar c.txt
-  ├── S0:    VCF → PLINK ped/map + bed → 用户审批
+  ├── S0:    VCF → 零深度掩蔽 → PLINK BED + 分型校验 → 用户审批
   ├── S0.2:  表型 ↔ 基因型对齐（gwas-pheno-align）→ 展示差异 → **用户确认** → keep.txt
   ├── S0.5:  --missing/--freq 检查 → 读懂分布 → 过滤（-geno 0.2 -maf 0.01 -hwe 1e-6）→ 用户审批
   │         └── （可选）PopLDdecay 全基因组 LD 衰减
@@ -67,8 +73,8 @@ allowed-tools:
 
 | 参数 | 说明 | 默认 |
 |------|------|------|
-| `--vcf` | **必填**，输入过滤后 VCF（gz 亦可） | — |
-| `--bfile` | 若已有 PLINK bfile 则跳过 S0（替代 `--vcf`） | 自动 |
+| `--vcf` | 使用 VCF 时必填，输入过滤后 VCF（gz 亦可） | — |
+| `--bfile` | 仅独立外部 bfile 可跳过 S0，须注明深度不可验证，禁止复用旧版未核实的转换结果 | 自动 |
 | `--prefix` | 输出前缀（不提供则从输入文件名推导） | 自动 |
 | `--pheno` | 表型文件（FID IID 值…或列式） | 用 fam 第 6 列 |
 | `--covar` | 协变量文件（FID IID 性别等） | 无 |
@@ -88,14 +94,10 @@ allowed-tools:
 ### 1. 后台运行（SESSION-SAFE）
 
 ```bash
-# Bash(background: true) — Harness 跟踪，本轮工具调用立即返回，对话框不阻塞
-# nohup ... & + 重定向 — 终端退出后进程继续运行，父进程不会等管道
-nohup bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
+bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1
 ```
 
-> ⚠️ 参数名是 **`background`**（不是 `run_in_background`，后者会被忽略）；
-> 且 `nohup ... &` **必须重定向** stdout/stderr，否则子进程持有输出管道、
-> 父进程要等子进程退出才返回 —— 这一轮会被卡住直到命令结束。
+> 在 Bash 工具中设 `background=true`，命令末尾不再加 `&`，让看门狗拿到真正的阶段退出码和核验事件。启动后立即结束本轮。后台完成通知只汇报结果和下一步，执行下一阶段仍按原审批规则。
 
 ### 2. 监测（.done 标记）
 
@@ -106,6 +108,12 @@ nohup bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
   （会把这一轮占住，对话框不解放）。不存在 `CronCreate` 工具。
 
 ### 2.5 自动推进
+
+从 VCF 起步时，S0 必须使用 `gwas-format-convert` 的统一掩蔽脚本与原始输入核对。
+S0 完成后及恢复时运行 `python "$VERIFIER" --stage 00_format_convert --run-dir "$RUN_DIR" --conversion-status`。
+报告过期、未完成、文件更换或缺少逐分型对账时停止。只从最早失效的阶段重新生成，重做依赖该文件的 QC、亲缘、PCA 和关联。
+不得使用先前的 .done、直接转换命令或旧版脚本绕过检查。向用户汇报 DP/GQ 分布和限制。
+
 
 1. 脚本启动后，检查 `.done` / `.failed` / `.pid`（**三者都要看**）
 2. `.failed` 存在 → **停止推进**，读失败原因如实告知用户（修复后重新审批该阶段）
@@ -132,7 +140,7 @@ nohup bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
 
 | 阶段 | `--stage` | 核心硬判据 |
 |---|---|---|
-| S0 格式转换 | `00_format_convert` | `.bed` 字节数 == `3 + n_var×⌈n_ind/4⌉`；魔数；`.bim/.fam` 结构；FID/IID 唯一；**样本集 == 输入 VCF** |
+| S0 格式转换 | `00_format_convert` | `.bed` 字节数 == `3 + n_var×⌈n_ind/4⌉`；魔数；`.bim/.fam` 结构；FID/IID 唯一；**样本集 == 输入 VCF**，原始 VCF 的缺失 GT 和零深度逐样本对账，记录低深度和低 GQ 分布 |
 | S0.5 QC 过滤 | `00.5_qc_filter` | 输出 bfile 结构；`0 < out ≤ in`；样本集守恒（除显式 keep/remove）；**过滤后实测值证明参数生效**：`min(MAF) ≥ -maf`、`max(F_MISS) ≤ -geno`、`min(P_HWE) ≥ -hwe` |
 | S1 亲缘/PCA | `01_kinship_pca` | GRM 行数 == 个体数、`.grm.gz` 4 列；对称矩阵方阵且行名 == 样本集；**eigenvec 行数/ID 集合 == 样本集**、eigenval 降序且 PC1 > 0 |
 | S1.5 遗传力 | `01.5_heritability` | 本轮输入和参数一致，方差分量、遗传力、区间和按性状判定一致，获准表型文件可复核 |
@@ -150,18 +158,23 @@ nohup bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
 | 键 | 用途 |
 |---|---|
 | `verifier_path` | `gwas_verify.py` 的**绝对**路径（阶段脚本在 `{RUN_DIR}/scripts/`，与仓库无相对关系） |
-| `prefix` | S0 的输出前缀（ped/map） |
-| `vcf` | S0 的输入 VCF（样本集对账用） |
+| `prefix` | S0 的输出前缀（BED/BIM/FAM） |
+| `vcf` | S0 的原始输入 VCF 绝对路径，禁止替换为已删深度的中间文件 |
+| `autosome_count` | 可选，限制常染色体编号 1 至所填整数。猪常染色体分析填 18 |
+| `genotype_only` | 默认 false。仅外部纯 GT 数据允许显式设 true，须说明无法评估 DP/GQ |
 | `input_bfile` | S0.5 的输入前缀（= S0 的 `prefix`） |
 | `qc_prefix` | 过滤后 QC 报告前缀（默认 `<输出 bfile>.qc`） |
 | `filter` | `{"geno":0.2,"maf":0.01,"hwe":1e-6}` 或 `"genos=0.2 maf=0.01 hwe=1e-6"` |
 | `min_snps` / `min_samples` | 规模下限：正整数判 hard，`0` = 显式不做，省略 = 登记 warn |
 | `keep` / `remove` | 显式声明样本筛选时，S0.5 的"样本减少"从 hard 降为 warn |
 | `bfile` | S1、S1.5 和后续分析的输入 bfile 前缀（S0.5 输出） |
+| `analysis_plan` | 新编排运行必填。目的、角色、关联模型、PC 数、固定效应、阈值和可选论文对照。S0.5 通过后锁定，切换方案须另建目录 |
 | `grm_prefix` / `pca_prefix` | S1 的 GRM / PCA 输出前缀 |
 | `heritability` | 新编排运行一律先写入的对象（默认 `{}`）。将 `--heritability-threshold`、`--heritability-pcs`、`--autosome-count` 对应写为 `threshold`、`pcs`、`autosome_count`；所选性状列名写为 `traits` 数组。完整参数见 `gwas-heritability` |
 | `assoc` | S2 的 GEMMA 结果路径（默认 `{RUN_DIR}/out/<prefix>_GWAS.assoc.txt`） |
 | `trait` / `methods` / `csv_dir` / `map` | S3：表型名、方法列表、CSV 目录（默认 `{RUN_DIR}/out`）、位点表 |
+| `significance_sources` | S4 的全部模型清单，每项包含 trait、label、path 及可选 p_column、threshold |
+| `gff` / `assembly_report` | S5 的原始 GFF3 和 NCBI 染色体编号映射 |
 | `source` / `sig_file` / `sig_thresh` / `images_dir` | S4：上游结果、显著位点清单、阈值（默认 `0.05/n`）、图片目录 |
 | `region` / `region_gt` | S4/S5：`chr:start-end` 与区域基因型文件 |
 | `out_prefix` / `top_site` | S5：LDBlockShow 输出前缀与峰顶位点 |
@@ -172,17 +185,19 @@ nohup bash "${SCRIPT_PATH}" > "${RUN_DIR}/nohup.out" 2>&1 &
 
 ### 3. 错误自动总结机制
 
-遇到任何管线错误，**必须**：
-1. **分析根因**：读日志，定位报错命令与信息
-2. **记录到对应子 skill**：在子 skill 的「错误预防清单」表新增一行
-3. **记录到本编排层**：在下方「错误预防」表新增一行
-4. **告知用户**：一句话说明错在哪、为何、已记录
+读取本轮校验报告和日志，按错误类别修正脚本，按原审批流程重验。经验库自动记录已识别的检查失败与需复核项，`/lessons` 可查。只有同一运行、同一阶段重新核验通过才报告恢复。不要把单次异常或含样本信息的日志写入公共 Skill。不得把 HWE、近亲或表型告警自动当作排除标准。
 
 ### 4. 对话推进机制
 
 **场景 A — 对话框开着**：阶段完成 → 汇报一行 → 生成下一阶段脚本交审批。
 
 **场景 B — 对话框关闭后恢复**：用户说「推进 GWAS」→ 状态检查：
+
+恢复时调用 `--resume-genotypes` 核实当前文件与报告的对应关系。S0 重新转换后从 S0.5 重新质控。
+若质控产物发生变化，应重算亲缘、PCA、遗传力及后续分析。将 S0.5 的 HWE、样本缺失和杂合度诊断带入审批。
+结合 S1 亲缘诊断及 S0.2 异常样本明细，记录对覆盖、批次和群体结构的复核。保留通过核实的数据，任何样本排除均需预先说明依据并重新确认分析集。
+S0.5 校验通过后将完整输出前缀写入 bfile。S1、S1.5 和 S2/S3 开工前核对本轮 QC 与群体结构产物。
+S4 必须用 `significance_sources` 汇总本轮全部已验证模型。S5 使用原始 GFF3 核对候选基因。
 
 旧运行若尚未开始关联，补写 `heritability` 参数并完成 S1.5 后再启动 S2/S3。恢复本轮时重新核对
 S1.5 的输入指纹与判定。修改输入或阈值后重新执行 S1.5。
@@ -234,6 +249,8 @@ if d.get("pass") is not True:
     print("blocked"); sys.exit(0)
 if not (d.get("checks") or []):
     print("empty"); sys.exit(0)
+if d.get("incomplete_checks") or d.get("hard_failures") or d.get("status", "PASS") != "PASS":
+    print("blocked"); sys.exit(0)
 print("ok")' "${RUN_DIR}/.verify/${stage_name}.json" "${stage_name}" 2>/dev/null || true)
             if [ "${verdict}" != "ok" ]; then
                 echo "⛔ ${stage_name} 有 .done 但**校验报告不可采信**（${verdict:-取不到}）——"
@@ -241,8 +258,12 @@ print("ok")' "${RUN_DIR}/.verify/${stage_name}.json" "${stage_name}" 2>/dev/null
                 echo "   gwas_verify.py --stage ${stage_name} --run-dir \"${RUN_DIR}\""
                 continue
             fi
+            verifier=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "${RUN_DIR}/run.params.json" 2>/dev/null || true)
+            if [ ! -f "$verifier" ] || ! python "$verifier" --stage "$stage_name" --run-dir "$RUN_DIR" --resume-genotypes; then
+                echo "⛔ ${stage_name} 的分型来源未核实或已变化，停止推进，重新核对 S0 和质控产物"
+                continue
+            fi
             if [ "${stage_name}" = "01.5_heritability" ]; then
-                verifier=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "${RUN_DIR}/run.params.json")
                 if ! status=$(python "${verifier}" --stage 01.5_heritability --run-dir "${RUN_DIR}" --heritability-status); then
                     echo "⛔ 遗传力判定已失效，重跑 S1.5 后推进"
                     continue
@@ -292,12 +313,12 @@ done
 
 | # | 检查项 | 相关 |
 |---|--------|------|
-| 1 | gz VCF 用 `vcftools --gzvcf`；`plink --vcf` 直接读 | format-convert |
+| 1 | 普通和压缩 VCF 均用 `mask_zero_depth.sh gwas`，再核对原始 VCF 与 BED | format-convert |
 | 2 | 过滤前先看 missing/frq 分布，`-hwe` 方向别用反（正值=保留 PASS） | qc-filter |
 | 3 | 检查 `wc -l` 位点数/个体数符合预期 | format-convert |
 | 4 | GEMMA 结果在 `output/` 且前缀带 `.`（`output/.xxx.sXX.txt`），需重命名；**0.98.5+ 亲缘文件不带 `.` 前缀**，用 `ls output/{p}*s*.txt` 定位 | gemma |
 | 4.5 | **GEMMA 的 bfile fam 无表型时必须 `-p`** — 否则 `Enforce failed for number of analyzed individuals equals 0` | gemma |
-| 5 | GEMMA `-c` 协变量无表头、前两列 FID IID；`-lmm` 前先 `-gk` 算亲缘 | gemma |
+| 5 | GEMMA `-c` 按 FAM 顺序、无 ID 和表头，首列截距；`-lmm` 前先 `-gk` 算亲缘 | gemma |
 | 6 | rMVP `attach.big.matrix` 需 `.desc` 同目录；`filePhe` 交互会挂死脚本；**表型文件需 tab+表头**（否则 `At least 2 columns...`）| mvp |
 | 6.5 | **rMVP `priority` 参数已移除** — 用 `ncpus=`；`MVP.Data` 输出表型文件是 `{out}.phe` 非 `.pheno` | mvp |
 | 7 | rMVP 分类协变量用 `model.matrix(~as.factor(...))`；**P 值按列名取**（实测列名 `<trait>.<method>`、在第 9 列；老文档写死的「第 8 列」是 SE） | mvp / visualization |
@@ -307,7 +328,7 @@ done
 | 10.5 | **LDBlockShow 需新版 libstdc++** — 仅系统库过旧时用 `sk_ensure_ld_path`（`skills/_shared/env.sh`）前插 conda lib；系统库够新则别设 `LD_LIBRARY_PATH` | ld-block |
 | 11 | **R 环境：需 R ≥ 4.0**（用 `conda run -n r-gwas Rscript`，含 rMVP/CMplot/pheatmap/reshape2）；系统 R 3.6 编译新版依赖失败 | 全部（R） |
 | 12 | 独立二进制（gcta64/gemma/PopLDdecay/LDBlockShow/Haploview）路径用 `command -v` 检测 | 全部 |
-| 13 | **gcta64/vcftools 缺失时的替代** — 亲缘/PCA 用 GEMMA `-gk 2` + plink `--pca`；vcftools 的 VCF→PLINK 用 plink `--vcf/--recode` | kinship-pca |
+| 13 | **gcta64 缺失时的替代** — 亲缘/PCA 用 GEMMA `-gk 2` + plink `--pca` | kinship-pca |
 | 14 | **表型与基因型样本必须一致** — 子集 bfile 先 `--keep` 表型样本，再送 GEMMA/rMVP（实测 162/162 匹配才无错） | 全部 |
 | 15 | **每阶段脚本收尾必须过门禁**（`gwas_verify.py --stage <stage>`）：未过则写 `.failed` + `exit 1`，**不得**无条件写 `.done`；`.verify/<stage>.json` 是编排层硬门禁的输入 | 全部（已接入：S0 / S0.5） |
 | 16 | **`verifier_path` 必须是绝对路径并写进 `run.params.json`** — 阶段脚本在 `{RUN_DIR}/scripts/`，与仓库无固定相对关系 | 全部 |

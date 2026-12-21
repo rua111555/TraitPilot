@@ -47,10 +47,20 @@ if pgrep -f "$pat" >/dev/null 2>&1; then
 fi
 
 nohup "$PY" run_web.py --host "$HOST" --port "$PORT" > web.log 2>&1 &
-sleep 2
-code=$(curl -s -o /dev/null -w "%{http_code}" -m 3 "http://$HOST:$PORT/api/config")
-if [ "$code" = "200" ]; then
-  echo "✅ 已启动  http://$HOST:$PORT   （解释器 $PY / 日志 web.log / 停止 ./start_web.sh stop）"
-else
-  echo "⚠️  启动可能失败，看 web.log："; tail -5 web.log
-fi
+web_pid=$!
+
+# 探活只访问本机 Flask，不使用代理，也不访问上游模型接口。
+CHECK_HOST="$HOST"
+if [ "$HOST" = "0.0.0.0" ]; then CHECK_HOST=127.0.0.1; fi
+for ((attempt = 0; attempt < 20; attempt++)); do
+  kill -0 "$web_pid" 2>/dev/null || break
+  if curl --noproxy '*' -fsS -o /dev/null -m 1 "http://$CHECK_HOST:$PORT/healthz" 2>/dev/null; then
+    echo "✅ 已启动  http://$HOST:$PORT   （解释器 $PY / 日志 web.log / 停止 ./start_web.sh stop）"
+    exit 0
+  fi
+  sleep 0.5
+done
+
+echo "⚠️ 本机 Web 服务未通过探活，看 web.log：" >&2
+tail -5 web.log >&2
+exit 1

@@ -307,6 +307,11 @@ def test_covariate_missing_is_hard_unless_filled(tmp_path):
                 "--fill-covar", "--outdir", out2)
     assert rc == 0, o
     assert read_lines(out2 / "covar_mvp.txt")[0] == "Taxa\tsex"
+    assert report(out2)["imputed_covariates"] == {"sex": 1}
+    assert run("approve", "--outdir", out2, "--note", "reviewed")[0] == 0
+    assert run("check", "--outdir", out2)[0] == 0
+    (out2 / "covar_mvp.txt").write_text("Taxa\tsex\na\t1\nb\t2\nc\t2\n")
+    assert run("check", "--outdir", out2)[0] == 1
 
 
 def test_id_col_inference_and_unknown_column(tmp_path):
@@ -493,3 +498,17 @@ def test_duplicate_iid_is_reported_as_fid_problem_not_normalize(tmp_path):
     assert "collision.dup_iid" in hf, hf
     detail = " ".join(c["detail"] for c in rep["checks"] if "dup_iid" in c["name"])
     assert "FID" in detail and "不是归一化" in detail, detail
+
+def test_outlier_is_reported_by_id_and_kept(tmp_path):
+    write_fam(tmp_path / "g.fam", GENO5)
+    write_pheno(tmp_path / "p.csv", ["Taxa", "IMF"],
+                [[iid, value] for (_, iid), value in zip(GENO5, [2, 2, 2, 2, 11.58])])
+    out = tmp_path / "out"
+    rc, message = run("analyze", "--pheno", tmp_path / "p.csv", "--geno", tmp_path / "g.fam",
+                      "--id-col", "Taxa", "--traits", "IMF", "--outdir", out)
+    assert rc == 0, message
+    checked = report(out)
+    assert checked["needs_confirmation"] is True
+    assert checked["value_outliers"]["trait[IMF]"]["samples"] == [
+        {"fid": "F5", "iid": "et231", "value": 11.58}]
+    assert "F5\tet231" in read_lines(out / "keep.txt")

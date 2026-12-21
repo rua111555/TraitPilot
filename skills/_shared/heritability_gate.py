@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import math
@@ -10,6 +11,51 @@ from pathlib import Path
 
 STAGE = "01.5_heritability"
 DEFAULT_THRESHOLD = 0.10
+
+
+def read_fam(prefix):
+    path = Path(f"{prefix}.fam")
+    rows = [line.split() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if len(rows) < 3 or any(len(row) != 6 for row in rows):
+        raise ValueError(f"{path} 至少需要 3 条有效的六列样本记录")
+    ids = [(row[0], row[1]) for row in rows]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{path} 存在重复 FID/IID")
+    return ids, [row[5] for row in rows]
+
+
+def keyed_rows(path, ids, *, covariates=False):
+    """Read S0.2 Taxa tables or FID/IID tables, joining by ID rather than row."""
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        first = handle.readline()
+        handle.seek(0)
+        source = csv.reader(handle, delimiter="\t") if "\t" in first else (line.split() for line in handle)
+        rows = [[value.strip() for value in row] for row in source if any(value.strip() for value in row)]
+    if not rows:
+        raise ValueError(f"输入表为空：{path}")
+    head = [value.lstrip("#").casefold() for value in rows[0]]
+    if head[:2] == ["fid", "iid"]:
+        n_keys, names, body = 2, rows[0][2:], rows[1:]
+    elif head[0] in ("taxa", "iid"):
+        n_keys, names, body = 1, rows[0][1:], rows[1:]
+    elif covariates:
+        n_keys, names, body = 2, [f"covar{i}" for i in range(1, len(head) - 1)], rows
+    else:
+        raise ValueError(f"{path} 必须包含 Taxa 或 FID/IID 表头")
+    if not names or any(not name for name in names) or len(set(names)) != len(names):
+        raise ValueError(f"{path} 的数值列列名为空或重复")
+    keys = [sample if n_keys == 2 else (sample[1],) for sample in ids]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"{path} 需要 FID/IID 两列，只有 IID 无法区分样本")
+    values = {}
+    for row in body:
+        key = tuple(row[:n_keys])
+        if len(row) != n_keys + len(names) or not all(key) or key in values:
+            raise ValueError(f"{path} 有列数不齐、ID 为空或重复的记录：{key}")
+        values[key] = row[n_keys:]
+    if not any(key in values for key in keys):
+        raise ValueError(f"{path} 的 ID 与 PLINK 样本没有交集")
+    return names, [values.get(key, [""] * len(names)) for key in keys]
 
 
 def read_object(path):

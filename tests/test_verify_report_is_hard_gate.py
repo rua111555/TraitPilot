@@ -66,7 +66,14 @@ def report_ok(stage):
 
     只给编排层门禁真正读的键：`stage` / `pass` / `checks`。
     """
+    extra = {}
+    if stage == "00_format_convert":
+        extra = {"genotype_qc_version": 1, "status": "PASS", "output_form": "bfile",
+                 "genotype_only": False, "autosome_count": None,
+                 "genotype_qc": {"vcf": {"usable_after_dp0": 10, "mask_mismatches": 0,
+                                         "by_sample": {"S1": {"dp_gq_assessed": 10}}}}}
     return {
+        **extra,
         "stage": stage, "run_dir": "/tmp/run", "pass": True,
         "missing_tools": [], "hard_failures": [], "warnings": [],
         "checks": [{"name": "reads", "level": "hard", "passed": True,
@@ -121,6 +128,18 @@ def make_run(tmp, *, stage, done=True, report=None, failed=False, pid_alive=Fals
         with open(os.path.join(run, ".pid", stage + ".pid"), "w",
                   encoding="utf-8") as f:
             f.write(str(os.getpid()))
+    if stage == "00_format_convert" and isinstance(report, dict):
+        files = []
+        for ext in (".vcf", ".bed", ".bim", ".fam"):
+            path = os.path.join(run, "data" + ext)
+            with open(path, "w") as f:
+                f.write("test")
+            st = os.stat(path)
+            files.append([path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+        report["source_files"] = files
+        with open(os.path.join(run, "run.params.json"), "w") as f:
+            json.dump({"vcf": files[0][0], "input_bfile": os.path.join(run, "data"),
+                       "verifier_path": os.path.join(REPO, "skills/gwas-pipeline/scripts/gwas_verify.py")}, f)
     if report is not None:
         body = report if isinstance(report, str) else json.dumps(
             report, ensure_ascii=False, indent=2)
@@ -286,3 +305,52 @@ def test_extracted_block_is_the_orchestrator_loop():
             f"要么门禁被删了，要么抽错了块")
         assert 'd.get("pass") is not True' in block and 'd.get("checks")' in block, (
             f"{rel}: 门禁的四类判据不全（pass / checks 至少各一处）")
+
+
+@pytest.mark.parametrize("rel", [name for name in DOCS if "wgs-" in name])
+@pytest.mark.parametrize("stage,label", [("04_joint_genotyping", "joint"),
+                                         ("05_filtering", "snp")])
+def test_timeout_cannot_resume_with_old_green_report(tmp_path, rel, stage, label):
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run/run.params.json").write_text(json.dumps({"sample_names": ["S1"]}))
+    rep = report_ok(stage)
+    rep["checks"].append({"name": label + ".genotypes", "level": "warn",
+                          "passed": False, "detail": "query rc=124"})
+    rc, out = run_block(rel, tmp_path, stage=stage, report=rep, strict=True)
+    assert rc == 0 and "⛔" in out and "✅" not in out
+
+
+def test_legacy_s0_report_does_not_resume(tmp_path):
+    rel = "skills/gwas-pipeline/SKILL.md"
+    old = report_ok("00_format_convert")
+    del old["genotype_qc"]
+    rc, out = run_block(rel, tmp_path, report=old, strict=True)
+    assert rc == 0 and "⛔" in out and "✅" not in out
+
+
+@pytest.mark.parametrize("rel", [name for name in DOCS if "wgs-" in name])
+@pytest.mark.parametrize("complete", [False, True])
+def test_gvcf_resume_requires_every_sample(tmp_path, rel, complete):
+    stage = "03_haplotypecaller"
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run/run.params.json").write_text(json.dumps({"sample_names": ["S1", "S2"]}))
+    rep = report_ok(stage)
+    rep["verified_vcfs"] = {}
+    for sample in ("S1", "S2"):
+        pair = []
+        for ext in (".g.vcf.gz", ".g.vcf.gz.tbi"):
+            path = tmp_path / (sample + ext)
+            path.write_text("test")
+            st = path.stat()
+            pair.append([str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+        rep["verified_vcfs"]["gvcf[" + sample + "]"] = pair
+    names = ["gvcf_coverage", "gvcf[S1].genotypes"]
+    if complete:
+        names.append("gvcf[S2].genotypes")
+    rep["checks"] = [{"name": name, "level": "hard", "passed": True} for name in names]
+    rc, out = run_block(rel, tmp_path, stage=stage, report=rep, strict=True)
+    assert rc == 0 and ("✅" in out) == complete and ("⛔" in out) != complete
+    if complete:
+        (tmp_path / "S1.g.vcf.gz").write_text("new version")
+        rc, out = run_block(rel, tmp_path, stage=stage, report=rep, strict=True)
+        assert rc == 0 and "⛔" in out and "✅" not in out

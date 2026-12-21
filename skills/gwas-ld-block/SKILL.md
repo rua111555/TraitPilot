@@ -150,7 +150,9 @@ CHR="..."                     # 区域染色体编号（须与 bfile/bim 一致�
 START="..."                   # 区域起点（bp）
 END="..."                     # 区域终点（bp）
 GWAS_PVALUE="..."             # GWAS 结果三列：chr  pos  -log10(p)
-GFF="..."                     # 注释 GFF 文件
+GFF="..."                     # 绘图工具使用的 GFF，可为转换后的格式
+ANNOTATION_GFF=""          # 与参考组装一致的原始 GFF3
+ASSEMBLY_REPORT=""            # NCBI 染色体别名映射，无需转换时可空
 CUTLINE="..."                 # 显著线（-log10 尺度，如 8.4 ≈ 3.92e-9）
 TOPSITE="..."                 # 峰顶位点（须在 -Region 范围内）
 
@@ -195,7 +197,7 @@ if ! python "${VERIFIER}" \
         --region "${CHR}:${START}-${END}" \
         --bfile "${BFILE}" \
         --source "${GWAS_SOURCE:-}" \
-        --top-site "${TOPSITE:-}"; then
+        --top-site "${TOPSITE:-}" --gff "${ANNOTATION_GFF:-}" --assembly-report "${ASSEMBLY_REPORT:-}"; then
     mkdir -p "$(dirname "${FAILED_FILE}")"
     {
         echo "stage=05_ld_block"; echo "time=$(date '+%F %T')"
@@ -215,6 +217,13 @@ date > "${DONE_FILE}"
 rm -f "${RUN_DIR}/.failed/05_ld_block.failed"   # 清掉上一轮的陈旧失败标记
 echo "[DONE] 05_ld_block 校验通过"
 ```
+
+## 候选基因证据
+
+门禁用与参考组装一致的原始 GFF3 作为证据来源。RefSeq 染色体编号与 VCF 不同时提供 NCBI assembly report。
+保留 `gene_start ≤ window_end` 且 `gene_end ≥ window_start` 的 gene/pseudogene。
+完整基因允许超出绘图窗口，也包括完全覆盖窗口的长基因。`{out_prefix}.genes.tsv` 区分窗口相交与峰顶落在基因体内。
+汇报时区分绘图窗口、实际 LD 区段和定位候选基因。未提供原始 GFF 或染色体映射无法核实时，分别报告未注释或校验失败。
 
 ## ⚠️ 错误预防清单
 

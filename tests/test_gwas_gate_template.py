@@ -77,7 +77,7 @@ def extract_tail(rel):
 def build_tail_script(rel, tmp, *, verifier_exit=0, write_report=True):
     """把收尾段包进最小骨架：`RUN_DIR` 由参数给，其余占位变量给哑值。
 
-    ⚠️ 只跑**收尾段**，不跑围栏里前面的真实工作（vcftools/plink）—— 那些会去读
+    ⚠️ 只跑**收尾段**，不跑围栏里前面的真实工作（bcftools/plink）—— 那些会去读
     真实输入文件。收尾段运行所需的 `RUN_DIR`/`PREFIX` 等由骨架供给。
     """
     script = os.path.join(str(tmp), "tail.sh")
@@ -325,6 +325,8 @@ def _make_vcf(path):
     n_ind, n_var = 12, 10
     samples = [f"S{i + 1}" for i in range(n_ind)]
     lines = ["##fileformat=VCFv4.2", "##contig=<ID=1>",
+             '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+             '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Quality">',
              '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
              "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(samples)]
     for j in range(n_var):
@@ -336,7 +338,7 @@ def _make_vcf(path):
             n_het = 2 + (j % 5)
             gts = ["0/1"] * n_het + ["0/0"] * (n_ind - n_het)
         lines.append("\t".join(["1", str(1000 + j * 10), f"1:{1000 + j * 10}",
-                                "A", "G", ".", "PASS", ".", "GT"] + gts))
+                                "A", "G", ".", "PASS", ".", "GT:DP:GQ"] + [gt + ":5:30" for gt in gts]))
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
@@ -344,10 +346,8 @@ def _make_vcf(path):
 def test_stage_scripts_run_end_to_end(tmp_path):
     """★端到端：S0 脚本 → S0.5 脚本 → 两阶段都留下 pass=true 的报告与 `.done`。
 
-    这条的价值是**模板可执行性**：文本断言看不出 `VCFTOOLS` 为空时那一行会不会
-    以 rc=127 炸掉、也看不出 `python "${VERIFIER}"` 能不能找到校验器。实测踩到过：
-    模板里 `${VCFTOOLS} --gzvcf ...` 在没装 vcftools 的机器上直接失败，而错误发生在
-    写任何标记之前 —— 编排层只会说"已中断"。
+    在真实 bash 中运行两份模板，覆盖共享掩蔽脚本、bcftools 插件、PLINK、
+    上游质量报告复核和校验器路径解析。
     """
     run = tmp_path / "run"
     run.mkdir()

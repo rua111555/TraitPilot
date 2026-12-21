@@ -84,7 +84,8 @@ class PermissionModel:
         allowed = "、".join(str(r) for r in self._all_roots())
         return (f"路径越出允许的工作区边界：{p}\n"
                 f"允许根：{allowed}\n"
-                f"如需访问，请把数据目录加入 config.json 的 permission_roots（或关闭 restrict_paths）。")
+                "如需访问外部数据，请将其所在目录的绝对路径加入 config.json 顶层的 "
+                "permission_roots 数组，再重启 Web 服务或重新启动 CLI。")
 
     def _all_roots(self) -> list[Path]:
         roots = list(self.roots)

@@ -1,12 +1,9 @@
 ---
 name: gwas-format-convert
 description: >
-  Convert GWAS input VCF to PLINK binary format (bed/bim/fam) using vcftools --plink
-  or plink --vcf --make-bed. Stage 0 of the GWAS pipeline. Handles both plain and
-  gzip-compressed VCF, checks genotype/individual counts with wc -l, and includes
-  the batch-recode to VCF needed by LD 分析 tools. Called by the orchestration
-  skill (gwas-pipeline) during Stage S0. 当用户提到 plink --file、--bfile、ped/map、
-  vcftools --plink、VCF 转格式 — match this skill.
+  Convert a plain or compressed VCF to PLINK BED/BIM/FAM for GWAS Stage S0.
+  Audit sample-level GT, DP and GQ and check the actual BED missing calls.
+  当用户提到 VCF 转 PLINK、基因型质量、零深度或缺失分型时使用。
 allowed-tools:
   - Read
   - Write
@@ -16,62 +13,18 @@ allowed-tools:
 
 # VCF → PLINK 格式转换 — Stage S0
 
-把 GWAS 输入 VCF（通常来自 WGS 过滤管线的 `*.snp.filter.vcf.gz`）转换为 PLINK 格式，
-作为后续质控过滤、GCTA / GEMMA / rMVP 关联分析的统一输入。
+对来自 WGS 的新文件和旧文件使用同一条路径。保留原始 VCF 和索引，输出独立的
+`{prefix}.bed/.bim/.fam`。后续表型对齐读取 FAM，S0.5 使用同一前缀的 bfile。
 
-**由编排 skill 调用**（`gwas-pipeline` 的 S0），也可独立使用。
+## 转换与核验
 
-## 输入
-
-| 来源 | 说明 |
-|------|------|
-| `{prefix}.vcf` / `{prefix}.vcf.gz` | 过滤后的全基因组 SNP VCF（可直接用 `--gzvcf` 读 gz） |
-| 参考基因组信息 | map/bed 格式转换不需要参考 fasta |
-
-## 输出
-
-| 文件 | 说明 |
-|------|------|
-| `{prefix}.ped` / `{prefix}.map` | `vcftools --plink` 中介格式（用于 plink `--file` 的 QC 检查） |
-| `{prefix}.bed` / `.bim` / `.fam` | filter 后用 `--make-bed` 生成的二进制格式（供 `--bfile` 使用） |
-| `{prefix}.LDdecay.vcf`（可选） | plink `--recode vcf` 批量转回 VCF（供 PopLDdecay / LDBlockShow） |
-
-> 先转出 `.ped/.map`（因为 Stage S0.5 缺失/MAF 检查基于 `plink --file`），
-> 再在过滤后生成 `.bed`（后续 `gcta64`/`gemma` 等用 `--bfile`）。
-
-## 核心命令
-
-### 1. VCF → PLINK ped/map（vcftools）
-
-```bash
-# 普通 VCF
-vcftools --vcf LDdecay.vcf --plink --out zx
-
-# gzip 压缩 VCF（⚠ 必须用 --gzvcf，不是 --vcf）
-vcftools --gzvcf COHORT.new.snp.filter.vcf.gz --plink --out cohort
-```
-
-### 2. 直接 VCF → PLINK bed（alternative，可跳过 ped/map 中介）
-
-```bash
-plink --vcf COHORT.new.snp.filter.vcf.gz --make-bed --out cohort --allow-extra-chr
-```
-
-> 默认路径：`--vcf` 按 `#CHROM` 编号转换；若原始染色体名为 `chr1`/`SSC7` 等带前缀或非常规编号，
-> 可能需要 `--allow-extra-chr` 或 `--chr-set` 处理。default 按常见二倍体核型（约 18~20 条常染色体 + X）兼容；**其他物种需按实际核型设 `--chr-set`**。
-
-### 3. 检查样本与位点数量
-
-```bash
-wc -l cohort.map cohort.ped   # map 行数=位点数；ped 行数=个体数
-```
-
-### 4. 过滤后 bed → VCF（LD 分析用）
-
-```bash
-plink --bfile cohort.wy1.snp --recode vcf --out cohort.LDdecay
-plink --bfile cohort.fm.snp --recode vcf --out LDdecay
-```
+- GWAS 的参数见 `gwas-pipeline` 契约，包含原始 `vcf`、`verifier_path` 和可选的 `autosome_count`。猪只分析 1–18 号常染色体时填整数 18。未设置时保留全部染色体，非标准编号需先核实映射。
+- 直接调用仓库内 `skills/_shared/mask_zero_depth.sh gwas`。脚本选取 PASS 双等位 SNP，再按样本将 `FORMAT/DP=0` 的 GT 设为缺失，保留同位点其他个体。禁止改用 INFO/DP、裸 PLINK、vcftools 或先删掉 FORMAT。依赖 bcftools 及其 +setGT 插件，失败必须停止。
+- 新旧 WGS 都必须有可评估的 DP 和 GQ。只有已确认来自外部且只提供 GT 的数据才可在参数中显式写 `"genotype_only": true`，报告必须披露无法评价测序深度。不可为通过门禁临时剥除字段或改名。
+- 低深度项目须汇报 `genotype_qc.vcf` 的原始非缺失数、零深度、处理后的缺失数、DP 1–2、GQ 为零、GQ 低于 20、DP 或 GQ 未知及各样本分布。GQ 为零已包含在 GQ 低于 20 中。未知值单列。低深度分箱只用于诊断，无项目依据不额外筛除或填充。
+- 每个样本至少要有同一条非缺失 GT 同时具备正深度和可读的 GQ，报告分别列出可评估数和 DP 为零且已缺失的数量。
+- 大文件可按染色体对同一脚本追加 `-r 1` 等参数，用原 VCF 的索引读取。合并清单每行一个 bfile 前缀，按原始坐标顺序合并。最终只对整套 PLINK 产物和原始 VCF 运行一次门禁。禁止分片覆盖总报告或只核最后一片。
+- 若仅有外部 bfile，按 `gwas-pipeline` 的外部输入约定从 S0.2 起步。不得把已知来自旧版未核验转换的 bfile 当外部输入跳过 S0。
 
 ## 脚本模板（SESSION-SAFE）
 
@@ -79,42 +32,37 @@ plink --bfile cohort.fm.snp --recode vcf --out LDdecay
 #!/bin/bash
 set -euo pipefail
 
-RUN_DIR="..."                 # 从 gwas-pipeline 生成
+RUN_DIR="..."
+IN_VCF_GZ="..."
+PREFIX="..."
 LOG_FILE="${RUN_DIR}/logs/00_format_convert.log"
 DONE_FILE="${RUN_DIR}/.done/00_format_convert.done"
 FAILED_FILE="${RUN_DIR}/.failed/00_format_convert.failed"
 PID_FILE="${RUN_DIR}/.pid/00_format_convert.pid"
-mkdir -p "$(dirname "${LOG_FILE}")" "$(dirname "${DONE_FILE}")" "$(dirname "${PID_FILE}")"
-# ⚠️ 开工先清掉本阶段自己的陈旧 .done：重跑一个曾成功过的阶段时，上一轮的 .done
-#    与本轮存活的 pid 并存，状态判定只看到 .done 就报「已完成」，用户据此推进下一
-#    阶段，而本阶段还在写同一个产物。（只清本阶段自己的，别抹掉其它阶段。）
-rm -f "${DONE_FILE}"
+mkdir -p "$(dirname "${LOG_FILE}")" "$(dirname "${DONE_FILE}")" "$(dirname "${PID_FILE}")" "$(dirname "${FAILED_FILE}")" "$(dirname "${PREFIX}")"
+rm -f "${DONE_FILE}" "${RUN_DIR}/.verify/00_format_convert.json"
 echo $$ > "${PID_FILE}"
 trap 'rm -f "${PID_FILE}"' EXIT
+trap 'echo "stage=00_format_convert reason=转换失败，查看本轮日志" > "${FAILED_FILE}"' ERR
 
-# 工具路径（运行时探测，勿写死本机路径；阶段脚本经 `conda run -n Agent` 执行）
-PLINK="$(command -v plink || { echo "✗ 找不到 plink —— 请激活 conda 环境 Agent" >&2; exit 1; })"
-# ⚠ vcftools 常缺失：优先直接用 plink --vcf --make-bed 替代（见「↑ 直接 VCF → PLINK bed」）
-VCFTOOLS="$(command -v vcftools || echo '')"
-
-# 输入/输出前缀（由 gwas-pipeline 生成脚本时替换为实际值）
-IN_VCF_GZ="..."               # 原始 VCF(.gz) 路径
-PREFIX="..."                  # 输出前缀（不带扩展名），如 cohort
-
-# gz VCF → ped/map
-# ⚠️ 两条路径都写全：vcftools 在很多机器上**没有装**（本机实测就没有），
-#    只写 `${VCFTOOLS} ...` 时变量为空 → 该行变成 ` --gzvcf ...` → 以 127 失败，
-#    而错误发生在**写任何标记之前**，四态判定只会说"已中断"。
-if [ -n "${VCFTOOLS}" ]; then
-    ${VCFTOOLS} --gzvcf "${IN_VCF_GZ}" --plink --out "${PREFIX}"
-else
-    echo "[INFO] 未找到 vcftools，改用 plink --vcf --recode 出 ped/map" >&2
-    ${PLINK} --vcf "${IN_VCF_GZ}" --recode --out "${PREFIX}"
+params="${RUN_DIR}/run.params.json"
+verifier_path="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "$params")"
+mask="$(dirname "$verifier_path")/../../_shared/mask_zero_depth.sh"
+PLINK="$(command -v plink)"
+count="$(python -c 'import json, sys; print(json.load(open(sys.argv[1])).get("autosome_count", ""))' "$params")"
+TRAITPILOT_GT_ONLY="$(python -c 'import json, sys; print(int(json.load(open(sys.argv[1])).get("genotype_only") is True))' "$params")"
+export TRAITPILOT_GT_ONLY
+chrom_args=(--allow-extra-chr)
+if [ -n "$count" ]; then
+    chrom_args=(--chr-set "$count" --autosome)
 fi
 
-# 数量核对
-n_map=$(wc -l < "${PREFIX}.map"); n_ped=$(wc -l < "${PREFIX}.ped")
-echo "SNPs: ${n_map}, individuals: ${n_ped}"
+bash "$mask" gwas "${IN_VCF_GZ}" |
+    "${PLINK}" --vcf /dev/stdin --vcf-half-call missing --double-id \
+        "${chrom_args[@]}" --snps-only just-acgt --keep-allele-order \
+        --set-missing-var-ids @:# --make-bed --out "${PREFIX}"
+wc -l "${PREFIX}.bim" "${PREFIX}.fam"
+trap - ERR
 
 # ─── 阶段收尾：先校验，再决定写哪个标记 ───
 # 定位校验器：由 gwas-pipeline 生成脚本时写进 run.params.json 的 verifier_path
@@ -159,47 +107,17 @@ rm -f "${RUN_DIR}/.failed/00_format_convert.failed"   # 清掉上一轮的陈旧
 echo "[DONE] 00_format_convert 校验通过"
 ```
 
-## 阶段结果校验（写 `.done` 前的门禁）
 
-收尾段的 `gwas_verify.py --stage 00_format_convert` 判的是**结果值**，不是"命令跑完了"：
+## 阶段结果校验与汇报
 
-| 判据 | 级别 | 抓什么 |
-|---|---|---|
-| `.bed` 字节数 == `3 + n_var × ⌈n_ind/4⌉` | hard | 写了一半 / 被截断的 bfile（不需要任何工具，纯结构等式） |
-| `.bed` 魔数 `6c1b01` | hard | 拿错文件 / 不是 PLINK 1 SNP-major |
-| `.bim`/`.fam` 均 6 列、位点数 > 0、个体数 > 0 | hard | 空数据集、列错位 |
-| FID/IID 不重复 | hard | 下游按 ID 连接时结果串行 |
-| `.fam` 样本集 == 输入 VCF 样本表头 | hard | **转格式时丢了样本**（最隐蔽的一类：结果里少人，没人会报错） |
-| 位点数 vs VCF 记录数 | warn | 多等位拆分/丢弃；差异要能解释 |
-| `--min-snps` / `--min-samples` | 声明才 hard | 规模不达预期 |
-
-> 样本名比对允许几种常见约定（`IID` / `FID` / `FID_IID` / `IID_IID` / `FID:IID`），
-> 但要求**在某个约定下集合完全相等** —— 实测本项目的 GWAS 产物里 `.fam` 是
-> `FID=IID=et10`、VCF 表头是 `et10_et10`，只比 IID 会把 162 个样本全判成"丢了"。
-
-## ⚠️ 错误预防清单
-
-| # | 检查项 | 违反后果 |
-|---|--------|---------|
-| 1 | **gzip VCF 用 `--gzvcf`**（`--vcf` 读不了 `.gz`） | vcftools 报错 / 读到空文件 |
-| 2 | **vcftools 对 `--vcf` 中的多等位/非 SNP 位点会报错** — 输入应是过滤后的 SNP-only VCF | 转换中断 |
-| 3 | **`wc -l` 必做** — 确认位点数/个体数与预期一致再进入下游 | 空数据集跑完整个管线才发现 |
-| 4 | **`--allow-extra-chr`** — 非标准染色体名（`chr7`/`SSC7` / X/Y） | plink 拒绝或丢弃染色体 |
-| 5 | **工具路径** — plink 用 `command -v` 运行时探测（勿写死本机路径）；vcftools 同样检测 | 子 shell 丢 PATH |
-| 6 | **别用 plink2 的 `--export-bed` 参数名混到 plink1.9** | 参数不识别 |
-| 7 | **写 `.done` 前必须过阶段门禁**（`gwas_verify.py --stage 00_format_convert`）：未过则写 `.failed` + `exit 1`，**不得**无条件写 `.done` | 中途错误传到下游且无人察觉（本阶段最常见的形态是"样本丢了但结果是好的"） |
-
-## QC 输出汇报
-
-```
-✅ 格式转换完成
-VCF:      COHORT.new.snp.filter.vcf.gz
-SNPs:     {N_MAP}
-个体:     {N_PED}
-输出:     {PREFIX}.ped/.map → {PREFIX}.bed/.bim/.fam
-```
+`gwas_verify.py --stage 00_format_convert` 检查 BED 魔数与长度、BIM/FAM 结构、样本集、目标位点数、坐标顺序和等位基因。
+校验器按样本 ID 对齐，逐条对比原始 VCF 中 GT 缺失或 DP 为零的分型与 BED 的缺失位。差异数必须为零。
+样本无有效分型、无法评估所需质量字段、工具异常、超时或原始文件变化都不得推进。
+报告中的 `genotype_qc_version`、`source_files` 和 `genotype_qc.vcf` 供恢复流程及下游复核。
+详细报告位于 `.verify/00_format_convert.json`，汇报时注明原始记录数、目标 SNP 数、样本数、质量分布和任何限制。
 
 ## 相关 Skill
 
-- `gwas-qc-filter` — 下一阶段：缺失率/MAF/HWE 过滤
-- `gwas-pipeline` — 编排层
+- `gwas-pheno-align` 核对表型与 FAM。
+- `gwas-qc-filter` 在处理好缺失值后按实际分析集重新计算 QC。
+- `gwas-pipeline` 负责阶段调度和断点恢复。

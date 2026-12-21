@@ -64,6 +64,7 @@ _SHARED = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), "_shared")
 if _SHARED not in sys.path:
     sys.path.insert(0, _SHARED)
+from gwas_qc_evidence import fences
 from verify_core import Report  # noqa: E402
 
 STAGE = "00.2_pheno_align"
@@ -784,6 +785,10 @@ def _collect_values(matched, col_ids, dup_policy, rep, kind, header,
             xs = [v[ci] for v in out.values() if v[ci] is not None]
             if xs:
                 mean = sum(xs) / len(xs)
+                if len(xs) < len(out):
+                    rep.extras.setdefault("imputed_covariates", {})[header[ci]] = len(out) - len(xs)
+                    rep.add("covariates.imputed", "warn", False,
+                            f"{header[ci]} 均值填补 {len(out)-len(xs)} 条，不能当作已观测的原始记录")
                 for v in out.values():
                     if v[ci] is None:
                         v[ci] = mean
@@ -810,17 +815,19 @@ def _collect_values(matched, col_ids, dup_policy, rep, kind, header,
             rep.add(f"{name}.tiny", "warn", False,
                     f"匹配上的有效样本只有 {len(vals)} 个，未做常量/分布判定")
         lo, hi = min(vals), max(vals)
-        s = sorted(vals)
-        q1 = s[len(s) // 4]
-        q3 = s[(3 * len(s)) // 4]
-        iqr = q3 - q1
-        if iqr > 0:
-            out_lo, out_hi = q1 - 3 * iqr, q3 + 3 * iqr
-            outliers = [v for v in vals if v < out_lo or v > out_hi]
+        span = fences(vals)
+        if span is not None:
+            out_lo, out_hi = span
+            outliers = [{"fid": fid, "iid": iid, "value": v[ci]}
+                        for (fid, iid), v in out.items()
+                        if v[ci] is not None and not out_lo <= v[ci] <= out_hi]
             if outliers:
+                rep.extras.setdefault("value_outliers", {})[name] = {
+                    "lower": out_lo, "upper": out_hi, "samples": outliers}
+                rep.extras["needs_confirmation"] = True
                 rep.add(f"{name}.range", "warn", False,
                         f"{len(outliers)} 个值超出 3×IQR 范围 [{out_lo:.4g}, {out_hi:.4g}]"
-                        f"（实际 {lo:.4g}~{hi:.4g}），前 5 个：{[round(v, 4) for v in outliers[:5]]}"
+                        f"（实际 {lo:.4g}~{hi:.4g}），前 5 个：{[(v['iid'], v['value']) for v in outliers[:5]]}"
                         f" —— 核对量纲/录入错误")
         rep.extras.setdefault("value_range", {})[name] = [round(lo, 6), round(hi, 6)]
     return out
@@ -910,6 +917,7 @@ def _finish(args, rep, outdir, written, unmatched_pheno, ambiguous):
         "id_col": args.id_col or "",
         "traits": args.traits or "",
         "covars": args.covars or "",
+        "imputed_covariates": rep.extras.get("imputed_covariates", {}),
         "normalize": args.normalize or "",
         "dup_policy": args.dup_policy,
         "min_match_rate": args.min_match_rate,
@@ -936,6 +944,7 @@ def _finish(args, rep, outdir, written, unmatched_pheno, ambiguous):
         json.dump(report, f, ensure_ascii=False, indent=2)
 
     _write_human_report(outdir, report, params)
+    rep.notify_learning()
     if not (args.json and not rep.blocked):
         print(rep.render())
     print(_human_summary(report))
@@ -1009,6 +1018,8 @@ def _write_human_report(outdir, r, params):
 def _output_hashes(outdir):
     names = ["keep.txt", "pheno_mvp.txt", "mapping_used.tsv",
              "unmatched_geno.tsv", "unmatched_pheno.tsv"]
+    if os.path.isfile(os.path.join(outdir, "covar_mvp.txt")):
+        names.append("covar_mvp.txt")
     h = {}
     for n in names:
         p = os.path.join(outdir, n)

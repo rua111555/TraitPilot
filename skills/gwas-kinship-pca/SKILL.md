@@ -39,6 +39,10 @@ allowed-tools:
 | `{prefix}.10.pca.eigenvec` / `.eigenval` | 前 10 个主成分 |
 | `PCA.{...}.pdf` | PC1 vs PC2 散点图 |
 
+样本亲缘诊断以本轮 QC 后的 PLINK 为输入，先按常染色体进行 LD 剪枝，再计算成对 PI_HAT。
+报告有效成对估计数和 PI_HAT ≥0.185 的样本对。该阈值仅用于提醒复核，群体背景、低深度和样本结构会影响估计，保留原样本集供混合模型校正。
+如需改变名单，返回样本对齐环节确认，再重新做 QC、PCA 和亲缘矩阵。
+
 > S1.5 用常染色体 GRM 估计 SNP 遗传力。GEMMA 和 rMVP 也可使用各自计算的亲缘矩阵。
 
 ## 核心命令
@@ -139,12 +143,21 @@ GCTA="$(command -v gcta64 || true)"     # 独立二进制；缺失时走回退�
 PLINK="$(command -v plink || { echo "✗ 找不到 plink —— 请激活 conda 环境 Agent" >&2; exit 1; })"
 
 # 输入/输出占位（由 gwas-pipeline 生成脚本时替换为实际值）
-PREFIX="..."                  # 过滤后 PLINK 前缀（S0.5 产物，不带扩展名）
-BFILE="${PREFIX}.wy1.snp"
+PREFIX="..."                  # 输出前缀，输入使用 run.params.json 的 bfile
+# 读取本轮 S0.5 的完整前缀，禁止另拼 .3.snp 或 .wy1.snp。
+BFILE="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["bfile"])' "${RUN_DIR}/run.params.json")"
 KINSHIP_R="..."               # R 脚本：下三角 → 对称矩阵 + 热图（GCTA 路径用）
 PCA_R="..."                   # R 脚本：PCA 散点图（GCTA 路径用）
 AUTOSOMES="$(python -c 'import json,sys; print(json.load(open(sys.argv[1])).get("heritability", {}).get("autosome_count", 22))' "${RUN_DIR}/run.params.json")"
 
+# 开工前确认本轮质控产物与报告一致。
+VERIFIER="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["verifier_path"])' "${RUN_DIR}/run.params.json")"
+python "${VERIFIER}" --stage 01_kinship_pca --run-dir "${RUN_DIR}" --bfile "${BFILE}" --analysis-input-status
+
+# 亲缘检查使用 LD 剪枝后的常染色体标记。模型仍用本轮 QC 后声明的基因型。
+RELATEDNESS="${PREFIX}.relatedness"
+"${PLINK}" --bfile "${BFILE}" --chr "1-${AUTOSOMES}" --indep-pairwise 50 5 0.2 --out "${RELATEDNESS}"
+"${PLINK}" --bfile "${BFILE}" --extract "${RELATEDNESS}.prune.in" --genome --out "${RELATEDNESS}"
 if [ -n "${GCTA}" ]; then
     # ─── GRM ───
     ${GCTA} --bfile "${BFILE}" --autosome-num "${AUTOSOMES}" --autosome \
@@ -189,7 +202,7 @@ rm -f "${RUN_DIR}/.verify/01_kinship_pca.json"
 if ! python "${VERIFIER}" \
         --stage 01_kinship_pca \
         --run-dir "${RUN_DIR}" \
-        --bfile "${BFILE}" \
+        --bfile "${BFILE}" --relatedness "${RELATEDNESS:+${RELATEDNESS}.genome}" \
         --grm-prefix "${PREFIX}.3.snp.kinship" \
         --pca-prefix "${PREFIX}.10.pca" \
         --kinship "${PREFIX}.3.snp.kinship.txt" \

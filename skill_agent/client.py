@@ -1,4 +1,4 @@
-"""Anthropic Messages API 客户端（纯 requests，无外部 SDK）。
+"""Anthropic Messages API 客户端（流式与非流式请求均可取消）。
 
 - 复用 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN
 - SSE 流式 + 非流式回退
@@ -7,12 +7,16 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import random
+import ssl
 import time
-from typing import Callable, Iterable
+from threading import Event
+from typing import Callable
 
-import requests
+import httpx
 
 
 class APIError(Exception):
@@ -30,6 +34,10 @@ class APIError(Exception):
         self.retry_after = retry_after
 
 
+class RequestCancelled(Exception):
+    """当前轮已取消。取消请求不进入重试或模型降级。"""
+
+
 class AnthropicClient:
     def __init__(self, base_url: str, api_key: str,
                  model: str, max_tokens: int, verbose: bool = False,
@@ -45,6 +53,7 @@ class AnthropicClient:
         # #12：过载重试耗尽后按列表切换后备模型（默认空 = 不切换）
         self.fallback_models = list(fallback_models or [])
         self.max_attempts = int(max_attempts)
+        self.cancel_event: Event | None = None
         # 最近一次请求**真实**的上下文用量（输入 token 总数）。0 = 尚未量到。
         #
         # 为什么要这个：决定「何时压缩上下文」只能靠真实用量，本地按字符估算不可靠
@@ -79,12 +88,14 @@ class AnthropicClient:
         models = [self.model] + [m for m in self.fallback_models if m != self.model]
         last_err: Exception | None = None
         for mi, model in enumerate(models):
+            self._check_cancelled()
             payload = self._payload(model, system, tools, messages, stream)
             try:
                 try:
                     blocks, stop_reason, out_tokens = self._attempt(
                         payload, stream, on_delta, on_thinking)
                 except APIError as error:
+                    self._check_cancelled()
                     # Some Messages-compatible gateways do not implement prompt caching.
                     message = str(error).lower()
                     if not (self.prompt_cache and error.status in (400, 422)
@@ -94,6 +105,7 @@ class AnthropicClient:
                     payload = self._payload(model, system, tools, messages, stream)
                     blocks, stop_reason, out_tokens = self._attempt(
                         payload, stream, on_delta, on_thinking)
+                self._check_cancelled()
                 if mi > 0:
                     self.model = model        # 记录实际生效模型
                     if self.verbose:
@@ -160,6 +172,7 @@ class AnthropicClient:
     def _attempt(self, payload: dict, stream: bool, on_delta, on_thinking=None):
         """对单个模型做退避重试（连接类异常 + 429/529/5xx 均重试）。"""
         for attempt in range(self.max_attempts):
+            self._check_cancelled()
             last = (attempt >= self.max_attempts - 1)
             retry_after: float | None = None
             try:
@@ -167,6 +180,7 @@ class AnthropicClient:
                     return self._stream(payload, on_delta, on_thinking)
                 return self._request(payload, stream=False)
             except APIError as e:
+                self._check_cancelled()
                 # 仅限流/过载/服务端错误可重试；鉴权、参数错误等立即抛出
                 if not e.retryable:
                     raise
@@ -189,39 +203,94 @@ class AnthropicClient:
                         msg += "。上游持续限流/过载，稍后再试或更换模型"
                     raise APIError(msg, status=e.status, retryable=False) from e
                 retry_after = e.retry_after
-            except (requests.RequestException, ValueError) as e:
+            except (httpx.HTTPError, ValueError, OSError) as e:
+                self._check_cancelled()
                 if last:
+                    if isinstance(e, httpx.ProxyError):
+                        raise APIError(
+                            "无法通过代理连接模型 API。请在运行 TraitPilot 的机器上检查代理是否在监听，"
+                            "以及 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 或 NO_PROXY 的设置。"
+                            "修正设置后重启 Web 服务。"
+                        ) from e
                     raise APIError(f"请求失败：{e}")
-            time.sleep(self._retry_delay(attempt, retry_after))
+            delay = self._retry_delay(attempt, retry_after)
+            if self.cancel_event is None:
+                time.sleep(delay)
+            elif self.cancel_event.wait(delay):
+                raise RequestCancelled()
         raise APIError("请求失败（重试耗尽）")
 
-    def _stream(self, payload: dict, on_delta, on_thinking=None) -> tuple[list[dict], str, int]:
-        headers = self._headers()
-        try:
-            resp = requests.post(
-                f"{self.base_url}/v1/messages",
-                headers=headers, json=payload, stream=True,
-                timeout=(30, 900),
-            )
-        except requests.RequestException:
-            raise
-        if resp.status_code != 200:
-            raise self._http_error(resp)
-        # 关键：text/event-stream 常缺 charset，requests 默认按 ISO-8859-1 解码 → 中文变乱码
-        resp.encoding = "utf-8"
-        it = resp.iter_lines(decode_unicode=True)
+    def _check_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise RequestCancelled()
 
+    def _stream(self, payload: dict, on_delta, on_thinking=None) -> tuple[list[dict], str, int]:
+        return asyncio.run(self._exchange_until_cancelled(payload, True, on_delta, on_thinking))
+
+    def _request(self, payload: dict, stream: bool = False) -> tuple[list[dict], str, int]:
+        return asyncio.run(self._exchange_until_cancelled(payload, stream))
+
+    async def _exchange_until_cancelled(self, payload, stream, on_delta=None, on_thinking=None):
+        if self.cancel_event is None:
+            return await self._exchange(payload, stream, on_delta, on_thinking)
+        self._check_cancelled()
+        request = asyncio.create_task(self._exchange(payload, stream, on_delta, on_thinking))
+        try:
+            while not request.done():
+                self._check_cancelled()
+                await asyncio.wait({request}, timeout=0.05)
+            self._check_cancelled()
+            return request.result()
+        finally:
+            # 取消仍在等待响应头或正文的 I/O，并等 HTTP 客户端关闭连接。
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+    @staticmethod
+    def _verify_setting() -> bool | ssl.SSLContext:
+        # 保留旧部署的自定义 CA 设置，包括 OpenSSL CA 目录。
+        bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+        if not bundle:
+            return True
+        if os.path.isdir(bundle):
+            return ssl.create_default_context(capath=bundle)
+        return ssl.create_default_context(cafile=bundle)
+
+    def list_models(self) -> list[str]:
+        resp = httpx.get(f"{self.base_url}/v1/models",
+                         headers={"Authorization": f"Bearer {self.api_key}"},
+                         timeout=8, verify=self._verify_setting(), follow_redirects=True)
+        if not resp.is_success:
+            return []
+        return [model["id"] for model in resp.json().get("data", []) if model.get("id")]
+
+    async def _exchange(self, payload, stream, on_delta, on_thinking):
+        timeout = httpx.Timeout(900, connect=30, pool=30)
+        async with httpx.AsyncClient(timeout=timeout, verify=self._verify_setting(),
+                                     follow_redirects=True, max_redirects=30) as client:
+            async with client.stream("POST", f"{self.base_url}/v1/messages",
+                                     headers=self._headers(), json=payload) as resp:
+                resp.encoding = "utf-8"
+                if resp.status_code != 200:
+                    await resp.aread()
+                    raise self._http_error(resp)
+                if stream:
+                    return await self._consume_stream(resp, on_delta, on_thinking)
+                await resp.aread()
+                return self._decode_response(resp)
+
+    async def _consume_stream(self, resp, on_delta, on_thinking) -> tuple[list[dict], str, int]:
         blocks: list[dict] = []
         stop_reason = ""
         usage_out = 0
-        last_type = ""
 
         def cur(index: int) -> dict:
             while len(blocks) <= index:
                 blocks.append({})
             return blocks[index]
 
-        for line in it:
+        async for line in resp.aiter_lines():
+            self._check_cancelled()
             if not line or line == "data: [DONE]":
                 # 兼容部分代理用 [DONE] 结束
                 if line == "data: [DONE]":
@@ -237,7 +306,6 @@ class AnthropicClient:
             if t == "error":
                 raise APIError(ev.get("error", {}).get("message", "stream error"))
             if t == "message_start":
-                last_type = "message"
                 self._note_usage(ev.get("message", {}).get("usage"))
                 if self.verbose:
                     print(f"[client] model={ev.get('message', {}).get('model', '')}", file=__import__("sys").stderr)
@@ -285,20 +353,11 @@ class AnthropicClient:
                 self._note_usage(usage)
             elif t == "message_stop":
                 break
-        resp.close()
 
         blocks = [b for b in blocks if b]
         return blocks, stop_reason, usage_out
 
-    def _request(self, payload: dict, stream: bool = False) -> tuple[list[dict], str, int]:
-        resp = requests.post(
-            f"{self.base_url}/v1/messages",
-            headers=self._headers(), json=payload, stream=False,
-            timeout=(30, 900),
-        )
-        if resp.status_code != 200:
-            raise self._http_error(resp)
-        resp.encoding = "utf-8"
+    def _decode_response(self, resp: httpx.Response) -> tuple[list[dict], str, int]:
         data = resp.json()
         blocks = data.get("content", [])
         stop_reason = data.get("stop_reason", "")
@@ -312,7 +371,7 @@ class AnthropicClient:
     # ---------------- 辅助 ----------------
     _ERROR_MSG_KEYS = ("message", "error", "detail")
 
-    def _http_error(self, resp: requests.Response) -> APIError:
+    def _http_error(self, resp: httpx.Response) -> APIError:
         """依据状态码构造 APIError，并标记是否可重试。"""
         retryable = self._retryable_status(resp.status_code)
         ra = self._retry_after_seconds(resp) if retryable else None
@@ -324,7 +383,7 @@ class AnthropicClient:
         # 429 限流 / 529 过载 / 5xx 服务端错误 → 退避重试
         return status in (429, 529) or status >= 500
 
-    def _error_text(self, resp: requests.Response, retryable: bool | None = None) -> str:
+    def _error_text(self, resp: httpx.Response, retryable: bool | None = None) -> str:
         status = resp.status_code
         body = ""
         try:
@@ -357,7 +416,7 @@ class AnthropicClient:
         return f"HTTP {status}：{body}"
 
     @staticmethod
-    def _retry_after_seconds(resp: requests.Response) -> float | None:
+    def _retry_after_seconds(resp: httpx.Response) -> float | None:
         """解析 Retry-After 头（秒数或 HTTP 日期），拿不到返回 None。"""
         raw = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
         if not raw:

@@ -19,6 +19,13 @@ allowed-tools:
 
 **由编排 skill 调用**，不直接暴露给用户。
 
+## 联合分型的样本级质量
+
+联合 VCF 保留原始分型供追溯。检查 `.verify/04_joint_genotyping.json` 的
+`genotype_qc.joint` 和各样本 DP、GQ 分布。部分 GATK 版本会把无覆盖的个体写成参考纯合。
+DP 为零的 GT 不得计入有效分型，最终由 Stage 5 掩蔽。联合 VCF 不可直接导入 PLINK。
+若报告为 INCOMPLETE、缺少必要的深度质量评估或验证超时，停止推进并重验。
+
 ## 输入
 
 - `run.params.json` — 全部参数（样本列表、参考基因组等）

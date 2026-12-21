@@ -19,7 +19,7 @@
 
 ## 0. 现状与本机实测约束（已复核）
 
-`agent/` 当前依赖：`requests>=2.31` + `PyYAML>=6.0` + `flask>=3.0`（`requirements.txt`，3 行）。
+设计 M5/M9 时，`agent/` 的本体依赖为 Requests、PyYAML 和 Flask。当前模型客户端改用 HTTPX，让 Web 可以直接取消模型请求。实际依赖以 [`requirements.txt`](../requirements.txt) 为准。
 **无 `pyproject.toml`，无 `requirements-optional.txt`，`skill_agent/sandbox.py` 与 `mcp_client.py` 均不存在**（green-field）。
 
 | 候选能力 | 实测 | 备注 |

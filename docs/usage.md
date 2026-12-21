@@ -30,12 +30,12 @@
 
 ### 依赖
 
-**Agent 本体**只依赖 `requests + PyYAML + flask`，装在 conda 虚拟环境 **`Agent`** 里
+**Agent 本体**只依赖 `HTTPX + PyYAML + Flask`，装在 conda 虚拟环境 **`Agent`** 里
 （与 WGS/GWAS 管线共用同一环境）；Python ≥3.10（本机 `Agent` 环境为 3.12.13）。
 
 ```bash
 cd ~/TraitPilot          # 仓库根（含 skills/）
-conda run -n Agent python -c "import requests, yaml, flask; print('ok')"   # 确认依赖在位
+conda run -n Agent python -c "import httpx, yaml, flask; print('ok')"   # 确认依赖在位
 ```
 
 > 用哪套解释器都行（`Agent` 环境 / base / 系统 python3 均可），只要装了这三个包。本项目的
@@ -55,12 +55,12 @@ Agent 从**本目录的 `config.json`** 与环境变量取配置，优先级：
 2. `config.json`（本目录或 `--config` 指定；模板见 `config.json.example`）
 3. 代码默认值
 
-首次使用：复制模板并填写 `api_key`：
+首次使用时，复制模板并填写 `api_key`。分析外部数据前，按下面的步骤配置 `permission_roots`。
 
 ```bash
 cd ~/TraitPilot          # 仓库根（含 skills/）
 cp config.json.example config.json
-# 编辑 config.json：填 api_key（及可选 base_url / model）
+# 编辑 config.json，填写 api_key，并按需配置 base_url、model 和 permission_roots
 python3 -m skill_agent
 ```
 
@@ -75,6 +75,22 @@ export ANTHROPIC_AUTH_TOKEN="<你的token>"
 > 把想用的能力由 `false` 改成 `true` 即开启（见下一节与 §7）。
 > 其 `env` 块可集中设置技能数据路径（`GENO_DIR` / `IMAGE_DIR` / …，见 §4.1），免去逐次 `export`。
 > 代理侧目前只稳定提供 `DSv4-flash` 一个模型 id（`claude-*` 常 503）。见 [参数 `-m`](#3-命令行参数总表)。
+
+### 启动前配置外部数据目录
+
+`Read`、`Write`、`Edit` 等文件工具默认可以访问项目工作目录。输入或输出在项目外时，把对应目录的**绝对路径**加入 `config.json` 顶层的 `permission_roots` 数组。这个键和 `model`、`env` 同级，旧配置缺少时可以直接加。以下片段可放在第一个 `{` 之后，末尾逗号连接原有字段。
+
+```jsonc
+"permission_roots": [
+  "/data/pig/genotypes",
+  "/data/pig/phenotypes",
+  "/data/pig/results"
+],
+```
+
+用实际的目录替换示例路径，在启动 TraitPilot 的机器上填写。`env` 给技能指定查找数据的位置，`permission_roots` 给文件工具授权。修改启动时选择的配置文件，默认是项目根目录下的 `config.json`，也可使用 `--config` 或 `SKILL_AGENT_CONFIG` 指定。保存后用 `./start_web.sh restart` 重启 Web，或退出后重新启动 CLI。
+
+本会话生成的 `~/.skill-agent/tasks/<task_id>/command.sh` 和 `output.log` 可直接用 `Read` 查看。日志也可通过 `TaskOutput(task_id=...)` 获取。
 
 ### config.json 功能开关一览
 
@@ -300,6 +316,10 @@ python3 run.py chat -p "列出 phenotype-extract 提供哪些表型" -m DSv4-fla
 
 **错误学习（CLI 和 Web）**：输入 `/lessons` 查看本项目最近 20 条记录。失败的 Bash 命令、超时、Web 后台进程的非零退出，以及 Write/Edit 的写入或匹配错误会分类计数。审批拒绝、被跳过的命令和仅仅启动后台任务都不是验证结果。
 
+通过 Agent 运行 WGS/GWAS 校验时，支持的检查还会分别记录「校验失败」「需复核」和同阶段复核通过。即使退出码为 0，HWE、表型极值、近亲、缺少注释或论文对照不完整也可提示复核。记录中使用固定类别和运行范围摘要，不保存原始样本号和表型。Agent 会在后续任务提示已有经验；告警不触发自动删样或更改统计标准。
+
+**GWAS 分析目的**：可以说「用合格全队列做独立分析，另建目录按论文做对照」。Agent 分开记录两套方案，分别核对有效样本、固定效应、PC、模型和阈值。缺论文原始名单或缺协变量时只报告部分对照。例子见 [GWAS 使用指南](../skills/gwas-pipeline/usage-guide.md#分析方案)。
+
 Agent 会在后续会话参考本项目常见问题。对于直接运行的项目内小脚本（如 `python3 job.py`、`bash job.sh`），会记录源文件指纹。如果脚本修订后以相同工作目录、执行后端和命令退出 0，会登记一次通过，并保留本次验证提供的简短修复说明，供以后读取或修改同一脚本时参考。退出 0 不替代产物校验。复合命令只记录失败，不据此认定某个脚本已经修复。
 
 例如，`job.py` 发生过语法错误后，用 Write/Edit 修改它时会先检查语法，检查不通过则保留原文件。预检限与本机检查器匹配的 Python/Bash、小脚本；不会执行草稿。任务审批和 Web 后台汇报规则不变。
@@ -310,7 +330,7 @@ Agent 会在后续会话参考本项目常见问题。对于直接运行的项�
 
 ```bash
 cd ~/TraitPilot          # 仓库根（含 skills/）
-./start_web.sh                       # 后台启动；日志 web.log；探活 /api/config
+./start_web.sh                       # 后台启动；日志 web.log；探活 /healthz（无需访问模型服务）
 ./start_web.sh 9000                  # 指定端口（host 仍 127.0.0.1）
 ./start_web.sh 0.0.0.0:8787          # 局域网可访问（谨慎）
 ./start_web.sh restart               # 重启（改了 config.json / 代码后必须用它重载）
@@ -323,12 +343,11 @@ cd ~/TraitPilot          # 仓库根（含 skills/）
 - 聊天气泡、实时工具调用卡片（Skill/Bash/Read/Write…）、技能侧栏（点技能预填指令）、模型/权限切换。
 - **快捷提问 chip**：输入框上方 4 个预设（列技能 / 说明 GWAS 流程 / 检索参数位置 / 当前会话用量），点一下即发送。
 - **实时用量徽标**：顶部随流式刷新本轮模型轮次与输出 token（接 M1a `usage` 事件）。
-- **停止按钮**：运行中「发送」按钮变「停止」，点按 abort 本次流并 `POST /api/cancel`，协作式终止当前轮次
-  （拒绝所有待确认命令；已起的后台任务不被杀）。
+- **停止按钮**会关闭当前轮的模型请求，拒绝待确认的操作，并取消本轮后续工具调用。已运行的前台命令返回后结束本轮。启动时选择了后台运行的分析任务会独立完成。
 - **导出对话**：一键把消息与工具卡片导出为 Markdown 文件下载。
 - **后台任务与对话**：用 `Bash background=true` 启动后即可在原会话继续提问。任务结束且会话空闲时，Web 服务会自动汇报退出状态、检查结果和下一步；页面会补上两次轮询之间完成的汇报。汇报不会自动执行下一阶段。模型服务不可用时仍会显示已知状态、日志位置和核查建议。需保持 Web 服务运行。
 - **命令审批弹窗**：`权限=危险命令询问`（默认，仅危险命令弹）或 `每条命令询问`（== CLI 的 `ask`）；
-  点「允许/拒绝」回复 `/api/confirm`，未答复即断开会自动拒绝并终止任务。
+  点「允许/拒绝」回复 `/api/confirm`。只要 Web 服务没有重启，请求会保持待确认；刷新或重连后可回到原会话处理，也可点「停止」取消本轮。
 - **默认只绑 `127.0.0.1`**。远程使用走 SSH 端口转发：
   `ssh -L 8787:127.0.0.1:8787 <server>`，再在本机浏览器打开。
 - **CLI 和 Web 默认开启 M13 持久化**（Web 断线可按 sid 恢复）；`persist: false` 或 `SKILL_AGENT_PERSIST=0` 可关。
@@ -594,12 +613,15 @@ python3 run.py chat --resume 20261014T101530-a1b2
 |---|---|
 | `缺少 API 凭证` | `config.json` 无 `api_key` 且环境变量 `ANTHROPIC_AUTH_TOKEN` 未设（复制 `config.json.example` 填写） |
 | 模型 503 / 无响应 | 代理侧 `claude-*` 常不可用；用 `-m DSv4-flash`，或用 `--fallback-models` 兜底 |
-| `python3 -m skill_agent` 报 `No module named` | 需在仓库根（含 `skills/`）目录下运行，用 `run.py` 或 `cd` 到仓库根 |
+| `No module named 'httpx'` | 在启动 TraitPilot 所用的 Python 环境运行 `python -m pip install -r requirements.txt`，再启动服务 |
+| `python3 -m skill_agent` 找不到 `skill_agent` | 在仓库根（含 `skills/`）运行，用 `run.py` 或 `cd` 到仓库根 |
+| 文件工具报「路径越出允许的工作区边界」 | 外部数据见[启动前配置外部数据目录](#启动前配置外部数据目录)。若路径是当前会话生成的 `~/.skill-agent/tasks/<task_id>/command.sh` 或 `output.log`，更新代码并重启 Web |
 | 找不到技能 | `--project <含 skills/ 的根>`，或确认从项目内运行；`--skills-dir` 可显式指定 |
 | `Search`/`RepoMap` 报「索引不可用」 | 目录不可写或本机缺 FTS5；`--index-dir` 换目录，或确认 `import sqlite3` FTS5 可用 |
 | 检索结果陈旧 | 索引按 `(mtime,size)` 增量；`--index-rebuild` 强制重建 |
 | docker 沙箱里编排 `.done` 找不到 | 工作目录与 `RUN_DIR` 必须以**相同宿主路径**挂载进容器 |
 | Web 打不开 | 默认只绑 `127.0.0.1`；远程用 SSH 转发；查 `web.log` |
+| 网页能打开，但对话报 `ProxyError` / `Connection refused` | Web 后端继承了启动终端的代理配置。在运行 TraitPilot 的机器上检查代理端口是否在监听；代理恢复后可重新发消息。若修改了代理环境变量，需要重启 Web 服务。`/healthz` 的 `200` 只表示本机 Web 服务就绪。 |
 | **前端显示的模型/技能与 `config.json` 不一致，或无法对话** | 多半是**旧的后台进程**还在跑（改过配置/代码但没重启）。`./start_web.sh restart` 重载，再 `Ctrl-Shift-R` 硬刷新浏览器 |
 | 审查 trace | `~/.skill-agent/traces/`（`--trace`）；会话日志 `~/.skill-agent/sessions/` |
 | **部署到新机器/换机后跑不通** | 先跑 `bash environment/check_env.sh`，按「核心缺失/可选缺失」逐项对照 [`environment/README.md`](../environment/README.md)（conda 环境、独立二进制、GLIBCXX、bash 版本等） |

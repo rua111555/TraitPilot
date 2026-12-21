@@ -32,7 +32,7 @@ bash environment/install.sh --cpu      # 无 GPU：torch 装 CPU 版
 
 | 层 | 内容 | 必需性 |
 |---|---|---|
-| **A. Agent 本体** | Python ≥3.10（实测 3.12）+ `requests` / `PyYAML` / `flask`，装在 conda 环境 `Agent` + 一个 LLM API 凭证 | **必需** |
+| **A. Agent 本体** | Python ≥3.10（实测 3.12）+ `HTTPX` / `PyYAML` / `flask`，装在 conda 环境 `Agent` + 一个 LLM API 凭证 | **必需** |
 | **B. 平台** | Linux/POSIX：`/bin/bash`、`nohup`、`curl`、`pgrep/pkill`；`sqlite3` 带 FTS5（仅检索/记忆用） | **必需** |
 | **C. WGS 工具链** | conda 环境 **`Agent`**：bwa · samtools · bcftools · htslib(tabix) · gatk4 · fastp · plink · numactl · openjdk（+ 本体三件套） | 跑 WGS 管线时必需 |
 | **D. GWAS 工具链** | `Agent` 中的 PLINK、NumPy、SciPy（S1.5 SNP 遗传力），`r-gwas` 中的 R 4.3 和 rMVP/CMplot 等，以及 gemma / gcta64 / LDBlockShow 等独立工具 | 跑 GWAS 管线时按阶段使用 |
@@ -50,7 +50,7 @@ bash environment/install.sh --cpu      # 无 GPU：torch 装 CPU 版
 
 | 包 | 导入名 | 用途 | 位置 |
 |---|---|---|---|
-| `requests>=2.31` | `requests` | Anthropic Messages API 客户端（CLI/Web 都走它） | `skill_agent/client.py:15` |
+| `httpx[socks]>=0.28,<1` | `httpx` | 可取消的模型请求 | `skill_agent/client.py` |
 | `PyYAML>=6.0` | `yaml` | 解析 `SKILL.md` frontmatter | `skill_agent/skills.py:16` |
 | `flask>=3.0` | `flask` | 仅 Web 前端（`@app.get/@app.post` 需 ≥2.0） | `webapp/server.py:18` |
 | `pytest`（可选） | `pytest` | 仅跑测试 | `tests/*.py` |
@@ -99,7 +99,7 @@ bash environment/install.sh --only agent
 conda create -n Agent -c bioconda -c conda-forge -y \
   bwa=0.7.19 samtools=1.23 bcftools=1.23.1 htslib=1.23 \
   gatk4=4.3.0.0 plink fastp numactl openjdk python=3.12
-conda run -n Agent pip install requests PyYAML flask        # harness 本体也装这里
+conda run -n Agent pip install -r requirements.txt        # harness 本体也装这里
 conda install -n Agent -c bioconda multiqc                  # 可选：聚合 fastp QC 报告
 
 # 备选：直接导入本机导出的 yml（复刻最完整，但频道写死清华镜像，新机器上常解不开）
@@ -121,7 +121,7 @@ conda env create -f environment/Agent.yml
 
 > ⚠️ **本机 `Agent` 环境里没有 multiqc**，需要时手动装。
 > ⚠️ `numactl` 亦可走系统包（`yum install numactl`）。
-> ⚠️ vcftools 本机**缺失**，技能已写明用 `plink --vcf --make-bed` 替代。
+> WGS 最终过滤和 GWAS 的 VCF 转换依赖 bcftools。用 `bcftools plugin -l` 确认有 `setGT` 和 `fill-tags`，按样本屏蔽零深度后再导入 PLINK。
 
 ### 1.4 GWAS 工具链 —— conda 环境 `r-gwas` + 独立二进制
 
@@ -137,7 +137,7 @@ conda env create -f environment/r-gwas.yml      # R 4.3.3 + rMVP/CMplot/pheatmap
 | `gxx_linux-64`（C++ 工具链） | 编译 rMVP 的 Rcpp 依赖 | 必需。**本机 r-gwas 未装 g++**，装包会报 `GLIBCXX`/C++14 |
 | `gemma` | S2 LMM 关联 | 必需（独立二进制，不在 conda） |
 | `gcta64` | S1 GRM/PCA | 可选（PLINK 可提供 PCA，S1.5 可用 PLINK 生成 GRM） |
-| `vcftools` | VCF→PLINK | 可选（用 plink 替代） |
+| `vcftools` | 其他 VCF 操作 | 可选，不能替代零深度处理 |
 | `LDBlockShow` / `ShowLDSVG` | S5 区域 LD block | 必需（源码编译安装到 `~/.local/bin`，`command -v` 探测） |
 | `Haploview.4.2.jar`（需 Java） | S5 单倍型 Block | 必需（`install.sh` 下载到 `~/.local/bin/Haploview.4.2.jar`，`java -jar` 运行） |
 | `PopLDdecay`、`Plot_OnePop.pl`（perl） | S0.5 LD 衰减 | 可选 |

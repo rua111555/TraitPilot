@@ -23,15 +23,14 @@ GWAS 各阶段脚本原本只在末尾 `date > "${RUN_DIR}/.done/<stage>.done"`�
 设计约束
 --------
 - **只解析产物，不重跑重活**：判据读 `.bed/.bim/.fam`、过滤后 `.frq/.lmiss/.hwe`、
-  关联结果表与图文件；不替用户重跑 plink/gemma/rMVP。唯一的例外是**数 VCF 行数**，
-  且带体积上限（超限则登记"未做该判定"而不是静默跳过）。
+  关联结果表与图文件；不替用户重跑 plink/gemma/rMVP。S0 流式核对原 VCF 与 BED 的缺失分型。
 - **不变量优先于阈值**：`.bed` 的字节数必须等于 `3 + n_var × ⌈n_ind/4⌉`（PLINK 1
   SNP-major 格式的结构不变量，抓截断，不需要任何工具）；样本集只能减不能凭空变；
   位点数只能减不能增。这些是**等式**，不是经验阈值。
 - **阈值必须由调用方声明**（`--maf/--geno/--hwe/--min-snps/--min-samples`，或
   `run.params.json` 的 `filter` / `min_*`）：声明后按 hard 判；未声明则登记一条 warn
   **明说"未做该判定"** —— 不静默通过，也不误拦。
-- 工具用 `command -v` 语义的 `tool()` 运行时探测（本文件其实不需要外部工具）。
+- 工具用 `command -v` 语义的 `tool()` 运行时探测（S0 需 bcftools）。
 
 用法（由阶段脚本在写 .done 前调用）
 -----------------------------------
@@ -63,6 +62,7 @@ _SHARED = os.path.join(
     "_shared")
 if _SHARED not in sys.path:
     sys.path.insert(0, _SHARED)
+from genotype_qc import BedMask, file_id, header_fields, report_quality, scan  # noqa: E402
 from verify_core import (  # noqa: E402
     Report, have, make_stage_registry, run, tool,
 )
@@ -70,6 +70,11 @@ from heritability_gate import (  # noqa: E402
     STAGE as HERITABILITY_STAGE, association_input, checked_summary, eligible_traits,
     load_summary, read_object, sha256, summary_path,
 )
+
+from gwas_qc_evidence import (fraction, hwe_metrics, hwe_rows, plink_rows, related_pairs,
+                         sample_metrics)
+from gwas_result_evidence import (association_rows, candidate_genes, summarize_models, write_tsv)
+from gwas_analysis_plan import design, plan_key
 
 _STAGES, stage = make_stage_registry()
 
@@ -82,7 +87,7 @@ _PARAM_KEYS = ("prefix", "vcf", "input_bfile", "qc_prefix", "filter",
                "bfile", "grm_prefix", "pca_prefix", "assoc", "kinship", "pheno",
                "trait", "methods", "csv_dir", "map", "source", "sig_file",
                "sig_thresh", "images_dir", "region", "region_gt", "out_prefix",
-               "top_site", "keep_file")
+               "top_site", "keep_file", "gff", "assembly_report", "pre_qc_prefix", "relatedness")
 
 # 位点数/样本数下限的"显式不做"语义（与 WGS 的 min_variants 一致）：
 #   正整数 → 判定并 hard；整数 0 → 明确不做（登记 warn 说明）；其它 → 畸形，hard。
@@ -140,16 +145,12 @@ def load_bfile(prefix):
     if missing:
         return None, missing
 
-    bim = _read_lines(prefix + ".bim") or []
     fam = _read_lines(prefix + ".fam") or []
-    variants = []
-    for i, ln in enumerate(bim, 1):
-        cols = ln.rstrip("\n").split("\t")
-        if len(cols) < 2:
-            cols = ln.split()
-        if len(cols) != 6:
-            return None, [f"{prefix}.bim 第 {i} 行不是 6 列（{len(cols)} 列）"]
-        variants.append(cols)
+    n_var = 0
+    with open(prefix + ".bim", "rb") as bim:
+        for n_var, line in enumerate(bim, 1):
+            if len(line.split()) != 6:
+                return None, [f"{prefix}.bim 第 {n_var} 行不是 6 列"]
     samples = []
     for i, ln in enumerate(fam, 1):
         cols = ln.rstrip("\n").split("\t")
@@ -158,8 +159,8 @@ def load_bfile(prefix):
         if len(cols) != 6:
             return None, [f"{prefix}.fam 第 {i} 行不是 6 列（{len(cols)} 列）"]
         samples.append((cols[0], cols[1]))
-    return {"form": "bfile", "prefix": prefix, "n_var": len(variants),
-            "n_ind": len(samples), "variants": variants, "samples": samples}, []
+    return {"form": "bfile", "prefix": prefix, "n_var": n_var,
+            "n_ind": len(samples), "samples": samples}, []
 
 
 def load_pedmap(prefix):
@@ -255,7 +256,7 @@ def sample_key(samples):
 
 
 # --------------------------------------------------------------------------- #
-# VCF 侧：样本表头 + 位点数（带体积上限）
+# VCF 侧：样本表头
 # --------------------------------------------------------------------------- #
 
 def vcf_samples(path):
@@ -274,29 +275,6 @@ def vcf_samples(path):
     except Exception:                                        # noqa: BLE001
         return None
     return None
-
-
-def vcf_variant_count(path, byte_cap=200 * 1024 * 1024):
-    """数非注释行。超过 `byte_cap` 的 gz 返回 None —— **如实"未做该判定"**。
-
-    ⚠️ 这里刻意不调 bcftools：GWAS 阶段的执行环境未必有它（plink/gemma 才是必需），
-    为一个 warn 级判据引入硬依赖不值得。代价是大 VCF 上不做数量对账，报告里写明。
-    """
-    if not have(path):
-        return None
-    size = os.path.getsize(path)
-    if path.endswith(".gz") and size > byte_cap:
-        return None
-    try:
-        opener = gzip.open if path.endswith(".gz") else open
-        n = 0
-        with opener(path, "rt", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if not line.startswith("#"):
-                    n += 1
-        return n
-    except Exception:                                        # noqa: BLE001
-        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -392,14 +370,14 @@ def check_samples_match_vcf(rep, ds, vcf):
     """
     vs = vcf_samples(vcf) if vcf else None
     if vs is None:
-        rep.add("samples_vs_vcf", "warn", False,
+        rep.incomplete("samples_vs_vcf",
                 "未能读取输入 VCF 的样本表头（文件不存在 / 无 #CHROM 行）——"
                 "**未做**样本集对账，本阶段不能声称样本没丢")
         return
     want = set(vs)
     forms = {name: {fn(fid, iid) for fid, iid in ds["samples"]}
              for name, fn in _vcf_id_forms()}
-    matched = [name for name, s in forms.items() if s == want]
+    matched = [name for name, s in forms.items() if s == want and len(s) == len(vs) == len(ds["samples"])]
     if matched:
         rep.extras["sample_id_convention"] = matched[0]
         rep.add("samples_vs_vcf", "hard", True,
@@ -424,6 +402,201 @@ def check_samples_match_vcf(rep, ds, vcf):
 # Stage S0：VCF → PLINK
 # --------------------------------------------------------------------------- #
 
+def _source_ids(vcf, prefix, form):
+    extensions = (".bed", ".bim", ".fam") if form == "bfile" else (".ped", ".map")
+    return [file_id(vcf)] + [file_id(prefix + ext) for ext in extensions]
+
+
+def _conversion_qc(args, rep, ds):
+    """Recheck the actual PLINK output, independently of how S0 was generated."""
+    bcf = tool("bcftools")
+    if not bcf:
+        rep.need_tool("bcftools", "验证输入 VCF 与 PLINK 分型")
+        return
+    params = _load_params(args.run_dir)
+    if params.get("vcf") and Path(params["vcf"]).resolve() != Path(args.vcf).resolve():
+        rep.add("source.vcf", "hard", False, "必须核对 run.params.json 中的原始 VCF")
+        return
+    ids = _source_ids(args.vcf, args.prefix, ds["form"])
+    rc, header, err = run([bcf, "view", "-h", args.vcf])
+    if rc:
+        rep.incomplete("vcf.readable", f"bcftools view -h rc={rc} {err[:240]}")
+        return
+    samples, tags = header_fields(header)
+    gt_only = params.get("genotype_only") is True
+    if gt_only and ({"DP", "GQ"} & tags or "##GATKCommandLine" in header
+                    or args.vcf.endswith(".filter.vcf.gz")):
+        raise ValueError("genotype_only 只适用于无 DP/GQ 的外部 GT 数据，不可绕过 WGS 校验")
+    if ds["form"] == "pedmap":
+        if not gt_only:
+            raise ValueError("VCF 质控要求 BED/BIM/FAM，旧 PED 无法核验逐分型掩蔽")
+        stats, _, _ = scan(bcf, args.vcf, samples, tags)
+    else:
+        fmt = dict(_vcf_id_forms())[rep.extras["sample_id_convention"]]
+        names = [fmt(*pair) for pair in ds["samples"]]
+        count = params.get("autosome_count")
+        if count is not None and (type(count) is not int or not 1 <= count <= 95):
+            raise ValueError("autosome_count 需要是 1–95 的整数")
+        with BedMask(args.prefix, names, samples, count) as bed:
+            stats, _, _ = scan(bcf, args.vcf, samples, tags, bed=bed)
+        bad = stats["mask_mismatches"]
+        rep.add("vcf.dp_zero_mask", "hard", bad == 0,
+                f"逐样本缺失状态与原始 GT 及 DP=0 对账，差异 {bad}，"
+                f"首个差异 {stats['first_mismatch'] or '无'}")
+    report_quality(rep, "vcf", stats, require_quality=not gt_only)
+    rep.add("variants_vs_vcf", "hard", ds["n_var"] == stats["selected"],
+            f"原始 VCF {stats['records']} 条，目标 {stats['selected']}，PLINK {ds['n_var']}")
+    if ids != _source_ids(args.vcf, args.prefix, ds["form"]):
+        raise ValueError("校验期间 VCF 或 PLINK 文件发生变化")
+    rep.extras.update(genotype_qc_version=1, source_files=ids,
+                      genotype_only=gt_only, autosome_count=params.get("autosome_count"))
+
+
+def require_conversion(run_dir, params, prefix=None):
+    """Prevent old .done files or changed inputs from bypassing S0 on resume."""
+    root = Path(run_dir)
+    stage_name = "00_format_convert"
+    report_path = root / ".verify" / (stage_name + ".json")
+    if not (params.get("vcf") or report_path.exists()
+            or (root / ".done" / (stage_name + ".done")).exists()
+            or (root / "scripts" / (stage_name + ".sh")).exists()):
+        return None  # standalone external bfile
+    report = read_object(report_path)
+    qc = report.get("genotype_qc", {}).get("vcf", {})
+    if (report.get("stage") != stage_name or report.get("pass") is not True
+            or report.get("status") != "PASS" or report.get("genotype_qc_version") != 1
+            or not qc.get("usable_after_dp0") or not report.get("checks")
+            or report.get("output_form") not in ("bfile", "pedmap")
+            or (not report.get("genotype_only") and (report.get("output_form") != "bfile"
+                or not qc.get("by_sample")
+                or not all(b.get("dp_gq_assessed") for b in qc["by_sample"].values())))
+            or (report.get("output_form") == "bfile" and qc.get("mask_mismatches") != 0)
+            or report.get("incomplete_checks") or report.get("hard_failures")
+            or not (root / ".done" / (stage_name + ".done")).is_file()
+            or (root / ".failed" / (stage_name + ".failed")).exists()):
+        raise ValueError("S0 缺少有效的逐分型质量报告，需从原 VCF 重新转换并核验")
+    if (report["genotype_only"] != (params.get("genotype_only") is True)
+            or report["autosome_count"] != params.get("autosome_count")):
+        raise ValueError("S0 质控模式或染色体范围已改变，请重跑 S0")
+    files = report["source_files"]
+    source = params.get("vcf") or files[0][0]
+    original = prefix or params.get("input_bfile") or os.path.splitext(files[1][0])[0]
+    if files != _source_ids(source, original, report["output_form"]):
+        raise ValueError("S0 输入或产物已改变，请重新转换及质控")
+    return files
+
+
+def _qc_ids(prefix):
+    return [file_id(prefix + ext) for ext in (".bed", ".bim", ".fam")]
+
+
+def genotype_inputs(args, params, *, resume=False):
+    """Bind downstream reports to the exact audited S0 and filtered files."""
+    root = Path(args.run_dir)
+    key = plan_key(root, params)
+    if resume and key:
+        report = read_object(root / ".verify" / (args.stage + ".json"))
+        if report.get("plan_key") != key:
+            raise ValueError("本阶段不是当前分析方案的产物，不能续跑")
+        if args.stage in _ASSOC_FORMATS:
+            _recheck_design(root, params, report, args.stage)
+    qc_stage = "00.5_qc_filter"
+    source = require_conversion(root, params, args.input_bfile if args.stage == qc_stage else None)
+    if args.stage == "00_format_convert":
+        if not source:
+            raise ValueError("S0 缺少分型质量报告")
+        return {}
+    qc_path = root / ".verify" / (qc_stage + ".json")
+    inputs = {"conversion_files": source} if source else {}
+    if args.stage == qc_stage and not resume:
+        return inputs
+    # An external bfile can start at S0.2. Once QC is present, bind its output too.
+    if not source and not qc_path.exists():
+        return inputs
+    qc = read_object(qc_path)
+    if not source and not qc.get("qc_files"):
+        return inputs  # legacy standalone QC report
+    if not qc.get("qc_diagnostics"):
+        raise ValueError("S0.5 缺少本轮样本/位点诊断，须重新质控")
+    if (qc.get("stage") != qc_stage or qc.get("pass") is not True
+            or qc.get("status") != "PASS" or not qc.get("checks")
+            or qc.get("hard_failures") or qc.get("incomplete_checks")
+            or qc.get("conversion_files") != source
+            or not (root / ".done" / (qc_stage + ".done")).is_file()
+            or (root / ".failed" / (qc_stage + ".failed")).exists()):
+        raise ValueError("S0.5 与当前 S0 不匹配或未通过，请从质控阶段重新运行")
+    files = qc["qc_files"]
+    prefix = args.bfile or params.get("bfile") or os.path.splitext(files[0][0])[0]
+    if files != _qc_ids(prefix):
+        raise ValueError("过滤后的 PLINK 文件已变化，请重新质控")
+    inputs["qc_files"] = files
+    for info in qc.get("qc_selection_files", []) + qc.get("qc_diagnostic_files", []):
+        if file_id(info[0]) != info:
+            raise ValueError("S0.5 的输入或已确认样本名单已变化，请重新质控")
+    alignment = root / "pheno_align" / "keep.txt"
+    keep = params.get("keep_file") or (alignment if alignment.exists() else None)
+    if keep and file_id(keep) not in qc.get("qc_selection_files", []):
+        raise ValueError("本轮 keep_file 与 S0.5 不一致，请按批准的样本集重新质控")
+    if args.stage in ("01.5_heritability", "02_gemma", "03_mvp"):
+        upstream = "01_kinship_pca"
+        report = read_object(root / ".verify" / (upstream + ".json"))
+        if (report.get("stage") != upstream or report.get("pass") is not True
+                or (root / ".failed" / (upstream + ".failed")).exists()
+                or not (root / ".done" / (upstream + ".done")).is_file()
+                or report.get("hard_failures") or report.get("incomplete_checks")
+                or any(report.get(key) != value for key, value in inputs.items())
+                or not report.get("analysis_files")):
+            raise ValueError("S1 的 PCA/亲缘报告未通过或来自旧质控，需重新计算 S1")
+        for info in report["analysis_files"]:
+            if file_id(info[0]) != info:
+                raise ValueError("PCA 或亲缘产物已变化，需重新校验 S1")
+        recorded = {info[0]: info for info in report["analysis_files"]}
+        options = params.get("heritability") or {}
+        explicit = options.get("grm_prefix")
+        grm = explicit or params.get("grm_prefix")
+        pca = params.get("pca_prefix")
+        expected = [pca + ".eigenvec", pca + ".eigenval"] if pca else []
+        if grm:
+            text = [grm + ".grm.gz", grm + ".grm.id"]
+            binary = [grm + suffix for suffix in (".grm.bin", ".grm.N.bin", ".grm.id")]
+            if all(Path(path).exists() for path in binary):
+                expected.extend(binary)
+            elif explicit or any(Path(path).exists() for path in text + binary):
+                expected.extend(text)
+        if any(file_id(path)[0] not in recorded for path in expected):
+            raise ValueError("run.params.json 的 PCA/GRM 与本轮 S1 校验产物不一致")
+        inputs["structure_files"] = report["analysis_files"]
+    if resume and args.stage != qc_stage:
+        report = read_object(root / ".verify" / (args.stage + ".json"))
+        if any(report.get(key) != value for key, value in inputs.items()):
+            raise ValueError("本阶段报告与当前分型或质控产物不一致，请重新运行")
+    return inputs
+
+
+def stage_evidence_files(report):
+    yield from report.get("design_files", [])
+    yield from report.get("analysis_files", [])
+    yield from report.get("association_files", [])
+    union = report.get("significance")
+    if union:
+        yield union["tsv"]
+        yield from (m["source"] for m in union["models"])
+    genes = report.get("candidate_genes")
+    if genes:
+        yield genes["tsv"]
+        yield from genes["sources"]
+
+
+def check_artifact_freshness(rep, paths):
+    """A validation rerun must not certify outputs older than their genotype input."""
+    files = [file_id(path) for path in paths]
+    if rep.extras.get("qc_files"):
+        baseline = max(info[4] for info in rep.extras["qc_files"])
+        if any(info[4] < baseline for info in files):
+            rep.incomplete("analysis.freshness", "分析产物早于本轮质控数据，必须重新计算")
+    return files
+
+
 @stage("00_format_convert")
 def verify_format_convert(args, rep):
     """S0：产出的 PLINK 数据集结构完整、样本一个不丢、位点数不是 0。"""
@@ -446,18 +619,13 @@ def verify_format_convert(args, rep):
 
     check_samples_match_vcf(rep, ds, args.vcf)
 
-    # 位点数与输入 VCF 的对账是 **warn**：S0 不做过滤，理论上应相等，但多等位拆分
-    # 与 plink 的 biallelic-only 策略会让数量变化，且 vcftools/plink 两条路径行为不同。
-    # 在没实测标定之前不写成 hard（本仓库的规矩：hard 必须有实测依据）。
-    n_vcf = vcf_variant_count(args.vcf) if args.vcf else None
-    if n_vcf is None:
-        rep.add("variants_vs_vcf", "warn", False,
-                "未能统计输入 VCF 的位点数（文件不存在或超过体积上限）——**未做该判定**")
-    else:
-        delta = ds["n_var"] - n_vcf
-        rep.add("variants_vs_vcf", "warn", delta == 0,
-                f"VCF {n_vcf} → PLINK {ds['n_var']}（{delta:+d}）"
-                + ("" if delta == 0 else "；若不是多等位拆分/非双等位位点被丢，查转换日志"))
+    if not rep.blocked:
+        try:
+            _conversion_qc(args, rep, ds)
+        except OSError as exc:
+            rep.incomplete("vcf.genotypes", str(exc))
+        except ValueError as exc:
+            rep.add("vcf.genotypes", "hard", False, str(exc))
 
     _declared_floors(rep, args, ds)
 
@@ -466,126 +634,95 @@ def verify_format_convert(args, rep):
 # Stage S0.5：QC 过滤
 # --------------------------------------------------------------------------- #
 
-def _read_qc_table(path, columns, tag):
-    """读 PLINK 的 `.frq/.lmiss/.hwe`；返回行 dict 列表，失败返回 (None, 原因)。"""
-    lines = _read_lines(path)
-    if lines is None:
-        return None, f"{tag} 文件不存在或为空：{path}"
-    rows, header = [], None
-    for ln in lines:
-        toks = ln.split()
-        if not toks:
-            continue
-        if header is None:
-            header = toks
-            continue
-        if len(toks) != len(header):
-            return None, f"{tag} 第 {len(rows) + 2} 行列数不符（表头 {len(header)}，本行 {len(toks)}）"
-        rows.append(dict(zip(header, toks)))
-    if header is None:
-        return None, f"{tag} 没有表头：{path}"
-    for c in columns:
-        if c not in header:
-            return None, f"{tag} 表头缺少 {c!r}（实际：{header}）"
-    return rows, None
+def check_post_filter_qc(rep, prefix, n_var, thresholds):
+    specs = [(".frq", "MAF", "maf", min), (".lmiss", "F_MISS", "geno", max),
+             (".hwe", "P", "hwe", min)]
+    for extension, column, name, reducer in specs:
+        path = prefix + extension
+        count = 0
+        value = None
 
+        def collect(rows):
+            nonlocal count, value
+            for row in rows:
+                count += 1
+                number = fraction(row[column])
+                if number is None:
+                    raise ValueError(f"{column} 在 {row['SNP']} 无法评估")
+                value = number if value is None else reducer(value, number)
 
-def check_post_filter_qc(rep, qc_prefix, n_var_out, flt):
-    """过滤后的 **实测值** 必须与声明的过滤参数一致 —— 证明参数真的生效。
-
-    ⚠️ 为什么必须读过滤后自己的 `.frq/.lmiss/.hwe`，而不是阶段日志里那句
-    "N variants remaining"：日志是**自报**，参数没传进去时它照样会打印一个数字。
-    这与 WGS 侧"判据读本体、不读派生数据"是同一条原则。
-    """
-    maf, geno, hwe = flt.get("maf"), flt.get("geno"), flt.get("hwe")
-
-    # --- MAF ---
-    rows, err = _read_qc_table(qc_prefix + ".frq", ["SNP", "MAF"], "post-filter .frq")
-    if err:
-        rep.add("qc.frq", "hard", False, err + "（阶段脚本必须在过滤后补跑 `plink --freq`）")
-    else:
-        rep.add("qc.frq.rows", "hard", len(rows) == n_var_out,
-                f"{len(rows)} 行 == {n_var_out} 个位点" if len(rows) == n_var_out else
-                f"**{len(rows)} 行 ≠ {n_var_out} 个位点** —— .frq 可能是过滤前的陈旧产物")
-        vals = []
-        bad = 0
-        for r in rows:
-            try:
-                vals.append(float(r["MAF"]))
-            except (KeyError, ValueError):
-                bad += 1
-        if bad:
-            rep.add("qc.maf", "hard", False, f"{bad} 个位点的 MAF 无法解析（NA/空值）")
-        elif maf is None:
-            rep.add("qc.maf", "warn", False,
-                    f"未声明 --maf 阈值，**未核对** MAF 下限（实测 min={min(vals):.4g}）"
-                    if vals else "无位点，无法核对 MAF")
-        elif not vals:
-            rep.add("qc.maf", "hard", False, "过滤后 .frq 没有任何位点")
-        else:
-            lo = min(vals)
-            rep.add("qc.maf", "hard", lo + 1e-9 >= maf,
-                    f"实测 min(MAF)={lo:.6g} ≥ 阈值 {maf:g}（过滤真的生效）" if lo + 1e-9 >= maf
-                    else f"**实测 min(MAF)={lo:.6g} < 阈值 {maf:g}** —— `-maf` 没有生效，"
-                         f"或 .frq 是过滤前的陈旧产物")
-
-    # --- 缺失率 ---
-    rows, err = _read_qc_table(qc_prefix + ".lmiss", ["SNP", "F_MISS"],
-                               "post-filter .lmiss")
-    if err:
-        rep.add("qc.lmiss", "hard", False, err + "（阶段脚本必须在过滤后补跑 `plink --missing`）")
-    else:
-        rep.add("qc.lmiss.rows", "hard", len(rows) == n_var_out,
-                f"{len(rows)} 行" if len(rows) == n_var_out else
-                f"**{len(rows)} 行 ≠ {n_var_out} 个位点** —— .lmiss 可能是陈旧产物")
         try:
-            hi = max(float(r["F_MISS"]) for r in rows) if rows else 0.0
-        except (KeyError, ValueError):
-            hi = None
-        if hi is None:
-            rep.add("qc.geno", "hard", False, "F_MISS 无法解析")
-        elif geno is None:
-            rep.add("qc.geno", "warn", False,
-                    f"未声明 --geno 阈值，**未核对**缺失率上限（实测 max={hi:.4g}）")
+            if extension == ".hwe":
+                collect(hwe_rows(path))
+            else:
+                with plink_rows(path, ["SNP", column]) as rows:
+                    collect(rows)
+        except (OSError, ValueError) as exc:
+            rep.add("qc" + extension, "hard", False, str(exc))
+            continue
+        rep.add(f"qc{extension}.rows", "hard", count == n_var,
+                f"{count} 行，预期 {n_var} 个过滤后位点")
+        threshold = thresholds.get(name)
+        if threshold is None:
+            rep.add(f"qc.{name}", "warn", False, f"未声明阈值，{reducer.__name__}({column})={value}")
         else:
-            rep.add("qc.geno", "hard", hi <= geno + 1e-9,
-                    f"实测 max(F_MISS)={hi:.6g} ≤ 阈值 {geno:g}" if hi <= geno + 1e-9
-                    else f"**实测 max(F_MISS)={hi:.6g} > 阈值 {geno:g}** —— `-geno` 没有生效")
+            ok = value is not None and (value <= threshold + 1e-9 if name == "geno"
+                                        else value >= threshold - (1e-12 if name == "hwe" else 1e-9))
+            rep.add(f"qc.{name}", "hard", ok,
+                    f"{reducer.__name__}({column})={value}，阈值 {threshold:g}")
 
-    # --- HWE ---
-    rows, err = _read_qc_table(qc_prefix + ".hwe", ["SNP", "TEST", "P"],
-                               "post-filter .hwe")
-    if err:
-        rep.add("qc.hwe", "hard", False, err + "（阶段脚本必须在过滤后补跑 `plink --hardy`）")
-    else:
-        # PLINK 1.9 在有/无表型时 TEST 列可能写成 ALL / ALL(NP) / AFF 等；
-        # 用 startswith("ALL") 兼容，且**只取 ALL**：AFF/UNAFF 行是同一批人的分层，
-        # 混进来会让"最不显著的那个"变成另一组人的值。
-        all_rows = [r for r in rows if str(r.get("TEST", "")).startswith("ALL")]
-        if not all_rows:
-            rep.add("qc.hwe", "hard", False,
-                    f"post-filter .hwe 里没有 TEST=ALL 行（实际 TEST: "
-                    f"{sorted({r.get('TEST') for r in rows})[:5]}）")
-        elif hwe is None:
-            lo = min(float(r["P"]) for r in all_rows)
-            rep.add("qc.hwe", "warn", False,
-                    f"未声明 --hwe 阈值，**未核对** HWE 下限（实测 min(P)={lo:.4g}）")
-        else:
-            try:
-                lo = min(float(r["P"]) for r in all_rows)
-            except (KeyError, ValueError):
-                rep.add("qc.hwe", "hard", False, "HWE 的 P 列无法解析")
-                return
-            rep.add("qc.hwe", "hard", lo + 1e-12 >= hwe,
-                    f"实测 min(P_HWE)={lo:.6g} ≥ 阈值 {hwe:g}" if lo + 1e-12 >= hwe
-                    else f"**实测 min(P_HWE)={lo:.6g} < 阈值 {hwe:g}** —— `-hwe` 没有生效，"
-                         f"或方向写反（hwe 是**保留 P 大**的位点）")
+
+def check_qc_diagnostics(args, rep, before_count, after):
+    if not args.pre_qc_prefix:
+        rep.incomplete("qc.diagnostics", "缺少过滤前 HWE、样本缺失率和杂合度报告，请用新模板重跑 S0.5")
+        return
+    try:
+        threshold = _effective_filter(args)[0].get("hwe")
+        diagnostic_p = threshold if threshold is not None and threshold > 0 else 1e-6
+        pre, post = args.pre_qc_prefix, args.qc_prefix or args.prefix + ".qc"
+        pairs = set(after["samples"])
+        report = {
+            "before": {"hwe": hwe_metrics(pre + ".hwe", diagnostic_p), "samples": sample_metrics(pre, pairs)},
+            "after": {"hwe": hwe_metrics(post + ".hwe", diagnostic_p), "samples": sample_metrics(post, pairs)},
+        }
+        expected = {"before": before_count, "after": after["n_var"]}
+        for key, rows in report.items():
+            stats = rows["hwe"]["overall"]
+            if stats["records"] != expected[key]:
+                raise ValueError(f"{key} HWE 记录数 {stats['records']}，预期 {expected[key]}")
+        stats = report["before"]["hwe"]["overall"]
+        if not stats["tested"]:
+            raise ValueError("过滤前没有可评估的 HWE 位点")
+        flagged = [x for x in report["before"]["samples"] if x["flags"]]
+        severe = stats["below"] / stats["tested"] >= .10
+        rep.add("qc.hwe_distribution", "warn", not severe,
+                f"P<{diagnostic_p:g}：{stats['below']}/{stats['tested']}，"
+                f"杂合子不足 {stats['het_deficit']}，过多 {stats['het_excess']}；"
+                "偏离超过 10% 时复核分层、亲缘、批次及覆盖")
+        rep.add("qc.sample_distribution", "warn", not flagged,
+                f"{len(flagged)} 个样本需复核，前 10 个 {[x['iid'] for x in flagged[:10]]}")
+        rep.extras["qc_diagnostics"] = report
+        rep.extras["qc_diagnostic_files"] = [file_id(prefix + ext) for prefix in (pre, post)
+                                             for ext in (".imiss", ".het", ".hwe")]
+        rep.extras["qc_review_required"] = bool(severe or flagged)
+    except (OSError, ValueError) as exc:
+        rep.incomplete("qc.diagnostics", str(exc))
 
 
 @stage("00.5_qc_filter")
 def verify_qc_filter(args, rep):
     """S0.5：输出 bfile 结构完整、样本不丢、位点只减不增、过滤参数真的生效。"""
     out = args.prefix
+    alignment = Path(args.run_dir) / "pheno_align" / "keep.txt"
+    if alignment.exists():
+        command = Path(_SHARED).parent / "gwas-pheno-align/scripts/pheno_align.py"
+        rc, stdout, stderr = run([sys.executable, str(command), "check", "--outdir", str(alignment.parent)])
+        if rc:
+            rep.incomplete("out.alignment", "样本对齐审批无效，" + (stderr or stdout).strip())
+            return
+    if alignment.exists() and (not args.keep_file or Path(args.keep_file).resolve() != alignment.resolve()):
+        rep.add("out.expected_samples", "hard", False, "S0.5 必须使用本轮已确认的表型对齐 keep.txt")
+        return
     ds, miss = load_dataset(out)
     if ds is None:
         rep.add("dataset.exists", "hard", False,
@@ -663,6 +800,13 @@ def verify_qc_filter(args, rep):
         flt = {}
     qc_prefix = args.qc_prefix or (out + ".qc")
     check_post_filter_qc(rep, qc_prefix, ds["n_var"], flt)
+    if not rep.blocked and (args.pre_qc_prefix or rep.extras.get("conversion_files")):
+        check_qc_diagnostics(args, rep, in_ds["n_var"], ds)
+        selection = [file_id(args.input_bfile + ext) for ext in
+                     ((".bed", ".bim", ".fam") if in_ds["form"] == "bfile" else (".ped", ".map"))]
+        if args.keep_file:
+            selection.append(file_id(args.keep_file))
+        rep.extras["qc_selection_files"] = selection
 
     _declared_floors(rep, args, ds)
 
@@ -870,33 +1014,12 @@ def read_source_pvalues(path):
     """
     if not have(path):
         return None, f"源结果文件不存在或为空：{path}"
-    name = os.path.basename(path).lower()
-    if name.endswith(".csv"):
-        header, rows = read_csv_rows(path)
-        if header is None:
-            return None, f"{path} 不是可解析的 CSV"
-        # SNP 列：优先 SNP / rs
-        idx_snp = next((i for i, h in enumerate(header)
-                        if h.upper() in ("SNP", "RS", "ID")), 0)
-        idx_p = len(header) - 1
-        out = {}
-        for r in rows:
-            if len(r) <= max(idx_snp, idx_p):
-                continue
-            p = as_pvalue(r[idx_p])
-            if p is not None:
-                out[r[idx_snp]] = p
-        return (out, None) if out else (None, f"{path} 里没有可解析的 P 值")
-    header, rows = read_assoc(path)
-    if not header or "p_wald" not in header:
-        return None, f"{path} 的列名里没有 p_wald（实际：{header}）"
-    idx_snp = header.index("rs") if "rs" in header else 0
-    out = {}
-    for r in rows:
-        p = as_pvalue(r.get("p_wald"))
-        if p is not None:
-            out[r.get(header[idx_snp])] = p
-    return (out, None) if out else (None, f"{path} 里没有可解析的 p_wald")
+    try:
+        with association_rows(path) as (records, _):
+            out = {snp: p for snp, _, _, p in records if p is not None}
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+    return (out, None) if out else (None, f"{path} 没有有效 P 值")
 
 
 def _gzip_lines(path):
@@ -1065,6 +1188,24 @@ def verify_kinship_pca(args, rep):
                     f"PC1 特征值 {vals[0]:.4g}" if vals[0] > 0 else
                     "**PC1 特征值 ≤ 0** —— PCA 没真正算出来")
 
+    if not rep.blocked:
+        files = ([pca + suffix for suffix in (".eigenvec", ".eigenval")] if pca else [])
+        files.extend(path for path in (kt, grm + ".grm.id" if grm else "",
+                                       grm + ".grm.gz" if grm else "", args.relatedness) if have(path))
+        if grm:
+            files.extend(grm + suffix for suffix in (".grm.bin", ".grm.N.bin") if have(grm + suffix))
+        rep.extras["analysis_files"] = check_artifact_freshness(rep, files)
+    if args.relatedness:
+        try:
+            metrics = related_pairs(args.relatedness, set(ds["samples"]))
+            flags = len(metrics["flagged_pairs"])
+            rep.extras["relatedness"] = metrics
+            rep.add("kinship.related_pairs", "warn", not flags,
+                    f"估计 {metrics['tested_pairs']} 对，{flags} 对 PI_HAT ≥ {metrics['threshold']:g}")
+        except (ValueError, OSError) as exc:
+            rep.incomplete("kinship.related_pairs", str(exc))
+    elif rep.extras.get("qc_files"):
+        rep.incomplete("kinship.related_pairs", "缺少质控后样本的 PLINK 亲缘诊断")
     _check_images(rep, args.images_dir or os.path.join(args.run_dir, "out"),
                   "plots", required=False)
 
@@ -1129,6 +1270,10 @@ def verify_gemma(args, rep):
         rep.add("assoc.header", "hard", False,
                 f"结果表没有 p_wald 列（实际列：{header}）—— 不是 GEMMA -lmm 的输出？")
         return
+    files = check_artifact_freshness(rep, [path])
+    rep.extras["association_files"] = files
+    rep.extras["association_models"] = [
+        {"path": files[0][0], "trait": args.trait or "", "label": "GEMMA", "p_column": "p_wald"}]
     rep.add("assoc.header", "hard", True, "列名含 p_wald")
     rep.add("assoc.rows", "hard", len(rows) > 0,
             f"{len(rows)} 个位点" if rows else "**0 个位点** —— 关联没有产出")
@@ -1210,6 +1355,10 @@ def verify_gemma(args, rep):
                 if meta_snp == len(rows) else
                 f"**元信息说分析了 {meta_snp} 个位点，实际只有 {len(rows)} 行** —— 结果被截断")
     if meta_n is not None and ds is not None:
+        if rep.extras.get("analysis_design"):
+            effective = next(iter(rep.extras["analysis_design"]["n_effective"].values()))
+            rep.add("analysis.sample_count", "hard", meta_n == effective,
+                    f"GEMMA 报告 {meta_n}，方案实际有效样本 {effective}")
         rep.add("meta.samples", "hard", meta_n <= ds["n_ind"],
                 f"分析了 {meta_n}/{ds['n_ind']} 个个体"
                 if meta_n <= ds["n_ind"] else
@@ -1246,12 +1395,16 @@ def _verify_mvp_trait(args, rep, trait, label_prefix):
         if header is None:
             rep.add(f"{label}.parse", "hard", False, f"{path} 无法解析")
             continue
+        files = check_artifact_freshness(rep, [path])
+        rep.extras.setdefault("association_files", []).extend(files)
         rep.add(f"{label}.rows", "hard", len(rows) > 0,
                 f"{len(rows)} 个位点" if rows else "**0 个位点**")
         idx, how = find_p_column(header, trait, m)
         if idx is None:
             rep.add(f"{label}.pcol", "hard", False, how)
             continue
+        rep.extras.setdefault("association_models", []).append(
+            {"path": files[0][0], "trait": trait, "label": m, "p_column": header[idx]})
         rep.add(f"{label}.pcol", "hard", True, f"P 值列 = 第 {idx + 1} 列（{how}）")
         if idx != len(header) - 1:
             rep.add(f"{label}.pcol.last", "warn", False,
@@ -1297,18 +1450,112 @@ def _verify_mvp_trait(args, rep, trait, label_prefix):
 # Stage S4：可视化 + 显著位点清单
 # --------------------------------------------------------------------------- #
 
+def significance_sources(args, *, required=False):
+    config = Path(args.run_dir) / "run.params.json"
+    params = read_object(config) if config.exists() else {}
+    key = plan_key(args.run_dir, params)
+    plan = params.get("analysis_plan")
+    sources = params.get("significance_sources")
+    if sources is None:
+        if required or key:
+            raise ValueError("run.params.json 缺少 significance_sources，请列出全部已完成模型")
+        return None
+    if not isinstance(sources, list) or not sources:
+        raise ValueError("significance_sources 必须是非空模型列表")
+    root = Path(args.run_dir)
+    expected = set()
+    identities = {}
+    for stage_name in ("02_gemma", "03_mvp"):
+        done = root / ".done" / (stage_name + ".done")
+        if not done.exists():
+            continue
+        report = read_object(root / ".verify" / (stage_name + ".json"))
+        if (report.get("stage") != stage_name or report.get("pass") is not True
+                or report.get("hard_failures") or report.get("incomplete_checks")
+                or (root / ".failed" / (stage_name + ".failed")).exists()):
+            raise ValueError(f"{stage_name} 未通过校验")
+        inputs = genotype_inputs(argparse.Namespace(**{**vars(args), "stage": stage_name}), params)
+        if any(report.get(key) != value for key, value in inputs.items()):
+            raise ValueError(f"{stage_name} 与当前质控产物不一致，请重新计算")
+        if key or report.get("analysis_design"):
+            _recheck_design(root, params, report, stage_name)
+        files = report.get("association_files") or []
+        if not files:
+            raise ValueError(f"{stage_name} 缺少结果来源清单，请用新校验器复核")
+        identities.update({item["path"]: item for item in report.get("association_models", [])})
+        for info in files:
+            if file_id(info[0]) != info:
+                raise ValueError(f"{stage_name} 结果文件已变化，请重新校验")
+            expected.add(info[0])
+    declared = [file_id(spec["path"])[0] for spec in sources]
+    for spec, path in zip(sources, declared):
+        identity = identities.get(path)
+        if identity and ((identity["trait"] and identity["trait"] != spec.get("trait"))
+                         or identity["label"] != spec.get("label")
+                         or (identity["p_column"] != spec.get("p_column", identity["p_column"]))):
+            raise ValueError(f"模型清单的性状、方法或 P 列与校验报告不符 {path}")
+    if len(declared) != len(set(declared)):
+        raise ValueError("significance_sources 重复使用了同一个结果文件")
+    if (key or expected or (required and not args.summarize_results)) and expected != set(declared):
+        raise ValueError("significance_sources 与本轮已通过的模型结果不一致")
+    if key:
+        for trait in {spec["trait"] for spec in sources}:
+            if {spec["label"] for spec in sources if spec["trait"] == trait} != set(plan["models"]):
+                raise ValueError(f"{trait} 的已完成模型与预定方案不一致")
+        for spec in sources:
+            if spec.get("threshold", "bonferroni") != plan.get("threshold", "bonferroni"):
+                raise ValueError("汇总显著性阈值不符合预定方案")
+    return sources
+
+
+def build_significance(args, rep, *, required=False):
+    try:
+        sources = significance_sources(args, required=required)
+        if not sources:
+            return
+        params = _load_params(args.run_dir)
+        if "analysis_plan" in params:
+            recorded = {}
+            for stage_name in _ASSOC_FORMATS:
+                root = Path(args.run_dir)
+                if (root / ".done" / (stage_name + ".done")).is_file():
+                    recorded[stage_name] = read_object(root / ".verify" / (stage_name + ".json"))["analysis_design"]
+            rep.extras["analysis_plan"] = params["analysis_plan"]
+            rep.extras["analysis_designs"] = recorded
+            _comparison(rep, next(iter(recorded.values())))
+        models, rows = summarize_models(sources, file_id)
+        path = Path(args.run_dir) / "out" / "significant_snps.tsv"
+        write_tsv(path, ("trait", "snp", "chrom", "pos", "model_count", "significant_p_by_model"), rows)
+        counts = {m["trait"]: 0 for m in models}
+        for row in rows:
+            counts[row[0]] += 1
+        rep.extras["significance"] = {"models": models, "union_by_trait": counts, "specifications": sources,
+                                       "tsv": file_id(path)}
+        rep.add("sig.union", "hard", True, f"{len(models)} 个模型，按性状去重 {counts}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        rep.incomplete("sig.union", str(exc))
+
+
 @stage("04_visualize")
 def verify_visualization(args, rep):
     """S4：图是真图；显著位点清单必须能由上游结果**重算出来**。"""
     images_dir = args.images_dir or os.path.join(args.run_dir, "out")
     _check_images(rep, images_dir, "plots")
 
+    root = Path(args.run_dir)
+    registered = any((root / ".done" / (stage + ".done")).exists() for stage in ("02_gemma", "03_mvp"))
+    build_significance(args, rep, required=registered or bool(rep.extras.get("qc_files")))
+    if rep.blocked:
+        return
+
     # 显著位点清单 × 上游结果：这是本阶段最容易"看起来做完了"的地方
     sig_file, source = args.sig_file, args.source
-    if not (sig_file and source):
+    if rep.extras.get("significance") and not sig_file:
+        pass
+    elif not (sig_file and source):
         rep.add("sig.source", "warn", False,
                 "未同时提供 --sig-file 与 --source，**未核对**显著位点清单是否与上游结果一致")
-    elif not have(sig_file):
+    elif not Path(sig_file).is_file():
         rep.add("sig.exists", "hard", False, f"显著位点清单不存在或为空：{sig_file}")
     else:
         pairs, err = read_source_pvalues(source)
@@ -1401,14 +1648,47 @@ def verify_ld_block(args, rep):
                 f"{len(body)} 个 LD block" if body else
                 "0 个 LD block —— 可能真实（该区域无强连锁），但值得看一眼")
 
-    if args.top_site and args.source:
-        pairs, serr = read_source_pvalues(args.source)
-        if serr:
-            rep.add("top_site", "warn", False, serr)
+    try:
+        peak = None
+        region = parse_region(args.region) if args.region else None
+        if args.top_site and args.source:
+            p_column = next((spec.get("p_column") for spec in _load_params(args.run_dir).get("significance_sources", [])
+                             if Path(spec["path"]).resolve() == Path(args.source).resolve()), None)
+            with association_rows(args.source, p_column) as (records, _):
+                matches = [(chrom, pos) for snp, chrom, pos, p in records
+                           if snp == args.top_site and p is not None]
+            if len(matches) != 1:
+                raise ValueError(f"上游结果无法唯一定位峰顶位点 {args.top_site}")
+            chrom, peak = matches[0]
+            if region and chrom and chrom != region[0].upper().removeprefix("CHR"):
+                raise ValueError(f"峰顶染色体 {chrom} 与窗口 {args.region} 不一致")
+            rep.add("top_site.found", "hard", True, f"上游结果已定位 {args.top_site}")
+        if not args.gff:
+            rep.add("genes.annotated", "warn", False, "未提供原始 GFF，未评估候选基因")
+            rep.extras["annotation_status"] = "not_requested"
+        elif not region:
+            raise ValueError("基因注释需要有效的 --region")
         else:
-            rep.add("top_site.found", "hard", str(args.top_site) in pairs,
-                    f"峰顶位点 {args.top_site} 在上游结果中" if str(args.top_site) in pairs
-                    else f"**峰顶位点 {args.top_site} 不在上游结果里** —— 区域/染色体对不上")
+            if peak is None and args.top_site:
+                chrom, sep, value = args.top_site.rpartition(":")
+                if not sep or chrom.upper().removeprefix("CHR") != region[0].upper().removeprefix("CHR"):
+                    raise ValueError("峰顶需要源结果中的位置列或 chr:pos 格式")
+                peak = int(value)
+            sources = [file_id(p) for p in (args.gff, args.assembly_report, args.source) if p]
+            genes = candidate_genes(args.gff, region, peak, args.assembly_report)
+            if sources != [file_id(p) for p in (args.gff, args.assembly_report, args.source) if p]:
+                raise ValueError("注释期间 GFF、assembly report 或关联结果已变化")
+            path = prefix + ".genes.tsv"
+            write_tsv(path, ("chrom", "start", "end", "strand", "gene_id", "gene", "contains_peak"), genes)
+            rep.extras["candidate_genes"] = {"window": args.region, "count": len(genes),
+                                              "config": {key: str(Path(getattr(args, key)).resolve())
+                                                         for key in ("gff", "assembly_report", "source")
+                                                         if getattr(args, key)},
+                                              "at_peak": [g[5] for g in genes if g[-1]],
+                                              "sources": sources, "tsv": file_id(path)}
+            rep.add("genes.annotated", "hard", True, f"窗口相交 {len(genes)} 个基因")
+    except (OSError, ValueError) as exc:
+        rep.incomplete("genes.annotated", str(exc))
 
 
 # --------------------------------------------------------------------------- #
@@ -1429,12 +1709,52 @@ def _requires_heritability(run_dir, params):
 
 
 def _association_preflight(args, params):
+    genotype_inputs(args, params)
     if not _requires_heritability(args.run_dir, params):
         return args.pheno, None
     summary = checked_summary(args.run_dir, args.bfile)
     fmt = _ASSOC_FORMATS[args.stage]
     path = association_input(args.run_dir, fmt, summary, args.trait)
     return str(path), summary
+
+
+def _comparison(rep, evidence):
+    differences = evidence["differences"]
+    label = {"independent": "独立分析", "partial": "仅部分对照，不能称为论文复现成功",
+             "design_matched": "已核对的设计项一致，不代表结果已复现"}[evidence["status"]]
+    rep.add("analysis.comparison", "warn", not differences,
+            f"{label}，{evidence['role']}，有效样本 {evidence['n_effective']}；" + "；".join(differences))
+
+
+def _check_design(args, params, summary, rep):
+    evidence = design(args, params, summary)
+    if not evidence:
+        return
+    receipt = Path(args.design_file).with_suffix(".json")
+    rep.extras["analysis_design"] = evidence
+    rep.extras["design_files"] = [file_id(args.design_file), file_id(receipt)]
+    rep.add("analysis.plan", "hard", True, f"已核对模型 {evidence['models']}、PC 数 {evidence['pcs']} 和固定效应 {evidence['covariates']}")
+    _comparison(rep, evidence)
+
+
+def _recheck_design(root, params, report, stage_name):
+    evidence = report.get("analysis_design")
+    if not evidence or report.get("plan_key") != plan_key(root, params):
+        raise ValueError("关联报告未绑定本轮分析方案")
+    files = report.get("design_files", [])
+    if len(files) != 2 or any(file_id(info[0]) != info for info in files):
+        raise ValueError("关联设计矩阵或开工记录已改变，请重跑关联")
+    traits = list(evidence["n_effective"])
+    args = argparse.Namespace(run_dir=root, stage=stage_name, methods=",".join(evidence["models"]),
+                              trait=traits[0] if len(traits) == 1 else "", design_file=files[0][0])
+    if design(args, params, checked_summary(root)) != evidence:
+        raise ValueError("当前输入与关联阶段的分析方案不一致")
+
+
+def _preflight_issue(args, name, error):
+    report = GwasReport(args.stage, args.run_dir)
+    report.incomplete(name, str(error))
+    report.notify_learning()
 
 
 def _load_params(run_dir):
@@ -1497,6 +1817,7 @@ def main():
     ap.add_argument("--stage", required=True,
                     help="阶段名（= 脚本名去掉 .sh），如 00_format_convert / 00.5_qc_filter")
     ap.add_argument("--run-dir", required=True, help="RUN_DIR（含 .verify/）")
+    ap.add_argument("--design-file", default="", help="关联模型实际使用的 out/analysis/<stage>.tsv")
     ap.add_argument("--prefix", default="", help="本阶段输出前缀（S0/S0.5 的 .bed 等）")
     ap.add_argument("--vcf", default="", help="S0 的输入 VCF（用于样本/位点对账）")
     ap.add_argument("--input-bfile", default="",
@@ -1532,7 +1853,18 @@ def main():
     ap.add_argument("--top-site", default="", help="S5 的峰顶位点（须在上游结果中）")
     ap.add_argument("--keep-file", default="",
                     help="S0.5：S0.2 对齐产出的 keep.txt（FID IID）—— 有它时以它为分析集基准")
+    ap.add_argument("--pre-qc-prefix", default="", help="过滤前 HWE/缺失率/杂合度报告前缀")
+    ap.add_argument("--relatedness", default="", help="S1 的 PLINK .genome 报告")
+    ap.add_argument("--gff", default="", help="与参考组装一致的原始 GFF3")
+    ap.add_argument("--assembly-report", default="", help="NCBI assembly report，用于染色体别名")
     modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--analysis-input-status", action="store_true", help="开工前核对 QC/PCA/亲缘产物")
+    modes.add_argument("--analysis-plan-status", action="store_true", help="只读预览 S2/S3 实际分析设计与论文差异")
+    modes.add_argument("--summarize-results", action="store_true", help="独立汇总全部声明的关联结果")
+    modes.add_argument("--conversion-status", action="store_true",
+                       help="开工或恢复时核对 S0 分型质量报告和输入")
+    modes.add_argument("--resume-genotypes", action="store_true",
+                       help="恢复时确认当前报告仍对应本轮分型和质控文件")
     modes.add_argument("--association-input", action="store_true",
                        help="S2/S3 开工前核遗传力门禁并输出可用的表型路径")
     modes.add_argument("--heritability-status", action="store_true",
@@ -1541,9 +1873,48 @@ def main():
     ap.add_argument("--quiet", action="store_true", help="只在失败时输出")
     args = ap.parse_args()
 
-    if args.association_input or args.heritability_status:
+    if args.summarize_results:
+        rep = GwasReport(args.stage, args.run_dir)
+        build_significance(args, rep, required=True)
+        rep.notify_learning()
+        print(json.dumps(rep.as_dict(), ensure_ascii=False))
+        return int(rep.blocked)
+
+    if args.conversion_status or args.resume_genotypes or args.analysis_input_status:
+        try:
+            params = read_object(Path(args.run_dir) / "run.params.json")
+            if args.analysis_input_status:
+                _fill(args, params)
+                genotype_inputs(args, params)
+            elif args.resume_genotypes:
+                _fill(args, params)
+                genotype_inputs(args, params, resume=True)
+                report = read_object(Path(args.run_dir) / ".verify" / (args.stage + ".json"))
+                for info in stage_evidence_files(report):
+                    if file_id(info[0]) != info:
+                        raise ValueError("阶段产物或证据已变化，请重新校验")
+                if args.stage == "04_visualize" and report.get("significance"):
+                    current = significance_sources(args, required=True)
+                    if current != report["significance"].get("specifications"):
+                        raise ValueError("汇总模型或显著阈值已变化，请重新汇总")
+                if args.stage == "05_ld_block" and report.get("candidate_genes"):
+                    genes = report["candidate_genes"]
+                    for key in ("gff", "assembly_report", "source"):
+                        value = getattr(args, key, "")
+                        if value and file_id(value)[0] != genes.get("config", {}).get(key):
+                            raise ValueError("基因注释来源已变化，请重新计算")
+            elif not require_conversion(args.run_dir, params, args.input_bfile):
+                print("外部 PLINK 输入，不含原始 DP/GQ，无法核实测序深度", file=sys.stderr)
+            return 0
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+            _preflight_issue(args, "conversion.gate", exc)
+            print(f"分型质量复核未通过，{exc}", file=sys.stderr)
+            return 1
+
+    if args.association_input or args.analysis_plan_status or args.heritability_status:
         try:
             if args.heritability_status:
+                genotype_inputs(args, read_object(Path(args.run_dir) / "run.params.json"))
                 summary = checked_summary(args.run_dir)
                 allowed = eligible_traits(summary)
                 print(json.dumps({"threshold": summary["options"]["threshold"],
@@ -1554,10 +1925,19 @@ def main():
                     raise ValueError("--association-input 只适用于 02_gemma 和 03_mvp")
                 params = read_object(Path(args.run_dir) / "run.params.json")
                 _fill(args, params)
-                path, _ = _association_preflight(args, params)
+                path, summary = _association_preflight(args, params)
+                if args.analysis_plan_status:
+                    evidence = design(args, params, summary, preview=True)
+                    print(json.dumps(evidence, ensure_ascii=False))
+                    return 0
+                evidence = design(args, params, summary, prepare=True)
+                if evidence and evidence["differences"]:
+                    print("仅部分对照：" + "；".join(evidence["differences"]), file=sys.stderr)
                 print(path)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            print(f"GWAS 遗传力门禁：{exc}", file=sys.stderr)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+            if not args.analysis_plan_status:
+                _preflight_issue(args, "analysis.plan" if args.association_input else "heritability.gate", exc)
+            print(f"GWAS 前置校验：{exc}", file=sys.stderr)
             return 1
         return 0
 
@@ -1569,26 +1949,72 @@ def main():
 
     rep = GwasReport(args.stage, args.run_dir)
 
+    config_path = Path(args.run_dir) / "run.params.json"
+    try:
+        key = plan_key(args.run_dir, params)
+        if key:
+            rep.extras["plan_key"] = key
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        rep.incomplete("analysis.plan", str(exc))
+    if config_path.exists() and not params:
+        try:
+            read_object(config_path)
+        except (OSError, ValueError) as exc:
+            rep.incomplete("params.readable", str(exc))
     fn = _STAGES.get(args.stage)
     if fn is None:
         rep.add("stage_known", "hard", False,
                 f"未知阶段 {args.stage!r}；已注册: {sorted(_STAGES)}")
     else:
         try:
-            if args.stage in _ASSOC_FORMATS and _requires_heritability(args.run_dir, params):
+            if args.stage != "00_format_convert":
+                try:
+                    inputs = genotype_inputs(args, params)
+                    rep.extras.update(inputs)
+                    verified = bool(inputs)
+                    if verified or args.stage == "00.5_qc_filter":
+                        rep.add("conversion.gate", "hard" if verified else "warn", verified,
+                                "S0 逐分型质控和文件身份已核对" if verified else
+                                "外部 PLINK 输入，无法从 BED 判断测序深度及原始 DP/GQ")
+                except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+                    rep.incomplete("conversion.gate", str(exc))
+            if args.stage in _ASSOC_FORMATS and not rep.blocked:
+                summary = None
                 try:
                     path, summary = _association_preflight(args, params)
-                    if not args.pheno or Path(args.pheno).resolve() != Path(path):
+                    if summary and (not args.pheno or Path(args.pheno).resolve() != Path(path)):
                         raise ValueError("关联阶段必须使用遗传力门禁返回的表型文件")
-                    args.association_traits = [args.trait] if args.trait else eligible_traits(summary)
-                    rep.add("heritability.gate", "hard", True, f"允许关联：{args.association_traits}")
+                    if summary:
+                        args.association_traits = [args.trait] if args.trait else eligible_traits(summary)
+                        rep.add("heritability.gate", "hard", True, f"允许关联：{args.association_traits}")
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     rep.add("heritability.gate", "hard", False, str(exc))
+                if not rep.blocked:
+                    try:
+                        _check_design(args, params, summary, rep)
+                    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+                        rep.incomplete("analysis.plan", str(exc))
+            if args.stage == "05_ld_block" and "analysis_plan" in params:
+                sources = significance_sources(args, required=True)
+                if not args.source or file_id(args.source)[0] not in {file_id(spec["path"])[0] for spec in sources}:
+                    rep.incomplete("analysis.plan", "LD 来源不是本轮方案中的关联结果")
             if not rep.blocked:
                 fn(args, rep)
+                if rep.extras.get("design_files") and not rep.blocked:
+                    baseline = max(info[4] for info in rep.extras["design_files"])
+                    if any(info[4] < baseline for info in rep.extras["association_files"]):
+                        rep.incomplete("analysis.plan", "关联结果早于本次模型输入，不能复用旧结果")
+                if args.stage == "00.5_qc_filter" and not rep.blocked and "analysis_plan" in params:
+                    plan_key(args.run_dir, params, bind=True)
+                if args.stage == "00.5_qc_filter" and not rep.blocked and rep.extras.get("qc_diagnostics"):
+                    files = _qc_ids(args.prefix)
+                    baseline = max(f[4] for f in rep.extras["qc_selection_files"])
+                    if min(f[4] for f in files) < baseline:
+                        rep.incomplete("conversion.gate", "质控产物早于本轮基因型或样本名单，须重新执行过滤")
+                    rep.extras["qc_files"] = files
         except Exception as e:                                # noqa: BLE001
             # 校验器自己出错 → 判失败而不是假装通过（与 WGS 门禁同一条 fail-closed）
-            rep.add("verifier_internal", "hard", False,
+            rep.incomplete("verifier_internal",
                     f"校验器内部异常（该阶段结果**未经校验**，不放行）: {e!r}")
 
     # 报告落盘：它是编排层硬门禁的输入（存在 / stage 匹配 / pass=true / checks 非空），
@@ -1603,6 +2029,7 @@ def main():
         rep.add("report_persisted", "hard", False,
                 f"校验报告无法写入 {vdir}: {e} —— 编排层硬门禁依赖它（检查写权限）")
 
+    rep.notify_learning()
     if args.json:
         print(json.dumps(rep.as_dict(), ensure_ascii=False, indent=2))
     elif not (args.quiet and not rep.blocked):
