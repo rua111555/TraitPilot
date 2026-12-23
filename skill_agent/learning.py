@@ -28,6 +28,8 @@ DIAGNOSTICS = (
 )
 TIPS = {kind: tip for kind, _, tip in DIAGNOSTICS}
 CHECK_TIPS = {
+    "locus": "逐项核对 S4 位点、组装版本、正链 REF/ALT 和证据快照，禁止自动翻转或猜测物种。",
+    "breeding": "按 FID/IID 重排表型，核对训练集和留出组是否独立，仅在训练折估计参数。",
     "design": "按当前方案重建模型输入，核对样本、固定效应、PC 和方法，方案变更请另建目录。",
     "comparison": "逐项列出与论文的差异；缺失资料只作部分对照，禁止补造协变量。",
     "imputation": "核实协变量缺失和填补依据，填补值不能当作论文的实测记录。",
@@ -235,7 +237,7 @@ class ErrorLearning:
             return ""
         key = self._target(path)
         return self.observe({"invocation": digest((tool + key).encode()), "target": key,
-                             "revision": "", "script": path.name[:100]}, kind)
+                             "revision": "open" if kind == "draft_syntax" else "", "script": path.name[:100]}, kind)
 
     def background(self, task, status, tasks_root):
         attempt = task.get("learning")
@@ -284,7 +286,7 @@ class ErrorLearning:
         checker = PY_CHECKER if kind == "python-syntax" else "bash"
         rows = self.for_file(path, kind, checker)
         notes = self.advice(rows)
-        if len(source) > MAX_SOURCE or not any(row["kind"] == kind and row["checker"] == checker for row in rows):
+        if not kind or len(source) > MAX_SOURCE:
             return "", notes
         argv = ([sys.executable, "-I", "-S", "-c",
                  "import sys; compile(sys.stdin.read(), '<script>', 'exec')"]
@@ -292,18 +294,28 @@ class ErrorLearning:
         try:
             result = subprocess.run(argv, input=source.encode(), capture_output=True, timeout=3,
                                     env={"LC_ALL": "C", "PYTHONIOENCODING": "utf-8"})
-            if result.returncode > 0:
+            if result.returncode != 0:
                 self.file_error(path, "语法预检", "draft_syntax")
-                return ("该脚本曾出现语法错误；本次语法预检未通过，文件未修改。请修正后再写入。\n"
+                return ("脚本语法预检未通过，文件未修改。请修正后再写入。\n"
                         + result.stderr.decode(errors="replace")[-800:]), notes
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"未完成语法预检（{type(exc).__name__}），文件未修改。", notes
+        for row in rows:
+            if row["kind"] == "draft_syntax" and row["revision"] == "open":
+                try:
+                    with self._db() as db:
+                        db.execute("UPDATE lessons SET recoveries=recoveries+1, revision='' "
+                                   "WHERE id=? AND generation=? AND revision='open'", (row["id"], row["generation"]))
+                except (OSError, sqlite3.Error):
+                    logging.getLogger(__name__).warning("Cannot record syntax recheck")
         return "", notes
 
     def prevention(self, skill=None):
         if not self.path.is_file():
             return ""
         relevant = {
+            "gwas-functional-annotation": {"locus", "annotation", "union", "provenance"},
+            "genomic-breeding": {"breeding", "cohort", "relatedness", "fit"},
             "gwas-pheno-align": {"cohort", "outliers", "imputation"},
             "gwas-qc-filter": {"hwe", "outliers", "cohort", "provenance"},
             "gwas-kinship-pca": {"relatedness", "cohort", "provenance"},
@@ -343,6 +355,10 @@ class ErrorLearning:
             return "暂时无法读取本项目的错误记录。"
         lines = []
         for row in rows:
+            if row["kind"] == "draft_syntax":
+                lines.append(f"#{row['id']} {row['script']} · 语法预检失败 {row['failures']} 次，"
+                             f"此后同路径草稿语法复核通过 {row['recoveries']} 次，不代表执行成功。")
+                continue
             if row["checker"] == "stage":
                 label = "需复核" if row["signature"] == "review" else "校验失败"
                 lines.append(f"#{row['id']} 阶段校验 · {row['kind']}：{label} {row['failures']} 次，"

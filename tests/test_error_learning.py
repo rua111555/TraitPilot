@@ -26,7 +26,9 @@ def agent(root, **options):
 def test_failure_changes_future_behavior_and_recovers(tmp_path, path, command, invalid, valid, kind):
     first = agent(tmp_path).tools
     write = {"file_path": path, "content": invalid}
-    assert not first.execute("Write", write).is_error
+    # Runtime recovery also applies to an existing external script. The tool
+    # now rejects invalid drafts even before the first runtime failure.
+    (tmp_path / path).write_text(invalid)
     for _ in range(2):
         assert first.execute("Bash", {"command": command}).is_error
     previous, = first.learning.rows()
@@ -40,7 +42,8 @@ def test_failure_changes_future_behavior_and_recovers(tmp_path, path, command, i
                                        "new_string": valid}).is_error
     assert not second.execute("Bash", {"command": "true"}).is_error
     assert not second.execute("Bash", {"command": command + " other"}).is_error
-    assert not any(row["recoveries"] for row in second.learning.rows())
+    assert not any(row["recoveries"] for row in second.learning.rows() if row["kind"] == kind)
+    assert any(row["recoveries"] for row in second.learning.rows() if row["kind"] == "draft_syntax")
     result = second.execute("Bash", {"command": command, "repair_summary": "闭合语句后再输出结果"})
     assert not result.is_error and "相同调用" in result.content
     third = agent(tmp_path)
@@ -58,7 +61,9 @@ def test_failure_changes_future_behavior_and_recovers(tmp_path, path, command, i
     assert "闭合语句后再输出结果" in third.answer("/lessons")
     assert len(prompts) == 1
     assert third.tools.learning.forget(row["id"])
-    assert not third.tools.execute("Write", write).is_error
+    assert not any(r["kind"] == kind for r in third.tools.learning.rows())
+    assert third.tools.execute("Write", write).is_error
+    assert (tmp_path / path).read_text() == valid
 
 
 def test_transient_and_denied_actions_do_not_validate_repairs(tmp_path):

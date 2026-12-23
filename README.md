@@ -1,10 +1,18 @@
 # TraitPilot — 面向基因组与表型分析的科研 Agent
 
-TraitPilot 将自然语言指令转成可审阅的分析步骤、脚本和工具调用。仓库内置 20 个技能，覆盖全基因组测序（WGS）分析、全基因组关联分析（GWAS）、SNP 遗传力估计、表型提取和样本对齐。可通过浏览器或命令行使用，无需 Claude Code。
+TraitPilot 将自然语言指令转成可审阅的分析步骤、脚本和工具调用。仓库内置 22 个技能，覆盖全基因组测序（WGS）分析、全基因组关联分析（GWAS）、SNP 遗传力估计、表型提取、样本对齐、位点功能解释、种质评价与基因组选择。可通过浏览器或命令行使用，无需 Claude Code。
+
+查看 [BOLE 对照、分析方法与公开数据实测](docs/bole-benchmarks.md)，或直接使用 [位点注释](skills/gwas-functional-annotation/SKILL.md) 和 [基因组选择](skills/genomic-breeding/SKILL.md)。位点注释默认离线，联网只查询获准的公开信息。
 
 **版本与变更**：[VERSION](VERSION) · [CHANGELOG](CHANGELOG.md)
 
 **文档**：[完整使用指南](docs/usage.md) · [分析环境与数据配置](environment/README.md)
+
+## v0.10.0 更新
+
+从已有 PLINK 数据开始，可以让智能体按一份确认过的清单推进多个数量性状。先按[清单说明](skills/gwas-pipeline/batch.md)准备环境和数据，再在 CLI 或 Web 对话中直接提交 `/gwas-run study.json`。智能体逐阶段调用工具，完成质控、遗传力筛查、GCTA MLMA、LD、位点证据、可选参考对照和图表。原有交互流程继续支持从 VCF 开始并逐步审批。
+
+[整体框架与验证汇报](docs/traitpilot-briefing.md) · [汇报幻灯片](docs/TraitPilot-v0.10.0.pptx) · [猪七性状复现与局限](docs/yang-pig-reproduction.md)
 
 ## v0.9.0 更新
 

@@ -1,5 +1,7 @@
 # 环境与部署（ENVIRONMENT）
 
+运行 [GWAS 清单模式](../skills/gwas-pipeline/batch.md)还需在启动 Agent 的 Python 中安装 NumPy、pandas、SciPy 和 matplotlib ≥ 3.6，并提供 PLINK 1.9 与 GCTA。可在项目根目录执行 `source environment/gwas-batch.sh` 检查。该脚本只调整当前 Bash 会话。
+
 > **这份文档面向「把 TraitPilot 装到一台新机器上的人」，不是本机备忘。**
 > 它列的是**跑通整个项目**所需的环境；`requirements.txt` 只是其中最小的一块（Agent 本体的三个
 > pip 包），**远不能代表全貌** —— 19 个技能背后还有两套 conda 环境、若干独立二进制、

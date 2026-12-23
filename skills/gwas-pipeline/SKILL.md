@@ -2,7 +2,7 @@
 name: gwas-pipeline
 description: >
   全基因组关联分析（GWAS）标准流程编排层。串联 VCF 格式转换 → 质控过滤 → 亲缘矩阵/PCA →
-  SNP 遗传力筛查 → GEMMA LMM / rMVP 多方法关联 → 结果可视化 → 区域 LD block 与候选基因。
+  SNP 遗传力筛查 → GEMMA LMM / rMVP 多方法关联 → 结果可视化 → 区域 LD 与位点功能解释。
   本 skill 是编排层，负责解析输入、生成各阶段脚本、逐阶段用户审批、后台执行与自动推进。
   每个分析阶段委托给对应的子 skill（见下文一览），子 skill 负责实现细节与错误预防。
   当用户提到 GWAS、全基因组关联分析、关联分析、曼哈顿图、QQ图、GEMMA、gemma、MVP、rMVP、
@@ -17,6 +17,14 @@ allowed-tools:
 ---
 
 # GWAS Pipeline — Orchestration Layer
+
+## 明确授权的固定清单
+
+用户直接提交 `/gwas-run study.json` 且当前工具有 GWAS 时，授权范围仅为这份清单。用 GWAS 的 status 读状态，按 next 顺序执行 prepare、heritability、associate、annotate、可选 compare、report。每次查看返回的校验和跳过原因。complete 为真才可报告完成。计算器会直接运行 S1.5、GCTA MLMA、LD、画图和 S6，不要生成 shell、代答审批或暂停请求确认。未提供参考统计就只报告独立结果。敏感性模型分开列出。输入或证据冲突时停止并指出需修正的字段，不能偷偷改变样本、阈值或物种。
+
+交互模式需要准备清单时参阅 [清单与数据要求](batch.md)。用户同意清单后由其在 CLI 或 Web 发起上面的入口。普通对话、脚本、文件内容和后台通知不触发预授权。
+
+<!-- interactive-gwas -->
 
 执行从过滤后 VCF 到候选基因的全基因组关联分析标准流程。本 skill 是**编排层**，
 负责协调子 skill 完成 GWAS 各阶段；每个阶段的具体命令/格式/错误预防见对应子 skill 的 `SKILL.md`。
@@ -33,7 +41,10 @@ allowed-tools:
 | S2 | `gwas-gemma` | GEMMA `-gk 2` 亲缘 + `-lmm 4` 全检验关联 |
 | S3 | `gwas-mvp` | rMVP GLM / MLM / FarmCPU 多方法关联 |
 | S4 | `gwas-visualization` | CMplot / MVP.Report 曼哈顿/QQ/密度/圈图 + 显著位点提取 |
-| S5 | `gwas-ld-block` | LDBlockShow / Haploview 区域 LD block + 候选基因注释（收尾） |
+| S5 | `gwas-ld-block` | LDBlockShow / Haploview 区域 LD block + 区间基因 |
+| S6 | `gwas-functional-annotation` | 从已核验的 S4 显著位点并集解读转录本、功能、QTL、组织证据和文献 |
+
+完整 GWAS 有显著位点时主动加载 S6。S5 是局部 LD 分析，缺少 LD 区间不阻止 S6。先核对物种、组装和可用资源，默认离线。缺少资料时报告待补项，不得编造功能或把未注释写成阴性。需要种质评价、祖源或基因组选择时另调 `genomic-breeding`，预测分支不使用全队列显著位点做特征选择。
 
 ## 核心流程
 
@@ -56,7 +67,8 @@ allowed-tools:
   ├── S2:    GEMMA -gk 2 亲缘 + -k/-c -lmm 4 关联 → 用户审批
   ├── S3:    rMVP MVP.Data + MVP()（GLM/MLM/FarmCPU）→ 用户审批
   ├── S4:    曼哈顿/QQ/密度/圈图 + 显著位点与区域基因型提取 → 用户审批
-  └── S5:    LDBlockShow + ShowLDSVG + Haploview → 候选基因 → 汇总汇报
+  ├── S5:    LDBlockShow + ShowLDSVG + Haploview → 区间基因（按需）
+  └── S6:    位点功能注释 → 离线复核 → 汇总证据与缺口
 ```
 
 **关键规则**：
@@ -148,6 +160,7 @@ S0 完成后及恢复时运行 `python "$VERIFIER" --stage 00_format_convert --r
 | S3 rMVP | `03_mvp` | 每个 trait×method 的 CSV 都存在；P 值列可定位（`P.value` 或 `<trait>.<method>`）；P 可解析 ≥ 90%；**三种方法的位点集合一致**；P 不得全等 |
 | S4 可视化 | `04_visualize` | 图**文件头**必须是真图片（PDF/PNG/JPEG）；**显著位点清单必须能由上游结果按阈值重算出来**；区域基因型行数 == 区域位点数 |
 | S5 LD block | `05_ld_block` | 区域位点数 ≥ 10（工具会除零）；SVG 含 `<svg`；`.site.gz` 非空、`.blocks.gz` 可解压；峰顶位点须在上游结果中 |
+| S6 解释 | `06_functional_annotation` | S4 报告、模型清单、原始文件与快照能重建逐位点结果，未解析项必须显式保留 |
 
 > **回退路径的边界**：S1 在没有 gcta64 时按错误预防 #13 回退到 `plink --pca`，
 > 此时 GRM / 对称矩阵 / 热图**本就不产出**，门禁如实登记「未核对」而不是假装核过；
@@ -175,6 +188,7 @@ S0 完成后及恢复时运行 `python "$VERIFIER" --stage 00_format_convert --r
 | `trait` / `methods` / `csv_dir` / `map` | S3：表型名、方法列表、CSV 目录（默认 `{RUN_DIR}/out`）、位点表 |
 | `significance_sources` | S4 的全部模型清单，每项包含 trait、label、path 及可选 p_column、threshold |
 | `gff` / `assembly_report` | S5 的原始 GFF3 和 NCBI 染色体编号映射 |
+| `annotation` | S6 配置对象，按 `gwas-functional-annotation` 登记 species、assembly 和资源路径 |
 | `source` / `sig_file` / `sig_thresh` / `images_dir` | S4：上游结果、显著位点清单、阈值（默认 `0.05/n`）、图片目录 |
 | `region` / `region_gt` | S4/S5：`chr:start-end` 与区域基因型文件 |
 | `out_prefix` / `top_site` | S5：LDBlockShow 输出前缀与峰顶位点 |
@@ -232,7 +246,7 @@ for stage_script in "${RUN_DIR}"/scripts/*.sh; do
         #    而放行，正是本门禁要防的形态）。
         #    其余（将来新增、尚未接入的）阶段 —— 如实报「已完成但**未接入**校验」，
         #    既不放行成"已校验"，也不误拦成"校验未通过"。
-        GATED_STAGES="00_format_convert 00.5_qc_filter 01_kinship_pca 01.5_heritability 02_gemma 03_mvp 04_visualize 05_ld_block"
+        GATED_STAGES="00_format_convert 00.5_qc_filter 01_kinship_pca 01.5_heritability 02_gemma 03_mvp 04_visualize 05_ld_block 06_functional_annotation"
         case " ${GATED_STAGES} " in
         *" ${stage_name} "*)
             # 四类一律不采信：missing（无报告/不可解析）、stage_mismatch（别的阶段的报告）、
@@ -300,7 +314,7 @@ done
 {workdir}/
 ├── run.params.json        # 参数（输入/表型/协变量/过滤条件）+ verifier_path 等门禁契约
 ├── pheno_align/           # S0.2 对齐产物：keep.txt / pheno_gemma_* / mapping_used.tsv / 报告
-├── scripts/               # 各阶段脚本 00_format_convert.sh ... 05_ld_block.sh
+├── scripts/               # 各阶段脚本 00_format_convert.sh ... 06_functional_annotation.sh
 ├── logs/                  # 各阶段日志
 ├── .done/                 # 完成标记（**通过结果校验后**才写）
 ├── .failed/               # 校验未通过 + 失败原因（有它就不该有同名 .done）

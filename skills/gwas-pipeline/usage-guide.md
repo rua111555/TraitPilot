@@ -80,6 +80,7 @@ VCF → S0 格式转换 → S0.2 表型对齐 → S0.5 质控 → S1 亲缘/PCA 
 | S3 | `03_mvp.sh` | `MVP.Data` → `attach.big.matrix` → `MVP(method=c(GLM,MLM,FarmCPU))` | `{trait}.{method}.csv` |
 | S4 | `04_visualize.sh` | `CMplot/MVP.Report` + P 阈值过滤 + `plink --extract` | `.pdf/.jpg` + `Sig.*.txt` |
 | S5 | `05_ld_block.sh` | `LDBlockShow -InGWAS -InGFF` + `ShowLDSVG` + `Haploview` | `.svg/.png` + Block |
+| S6 | `06_functional_annotation.sh` | `gwas-functional-annotation/scripts/annotate.py --run-dir "$RUN_DIR"` 再走统一门禁 | `out/annotation/` 下的证据、快照、表格与报告 |
 
 > 8 个数据阶段在写 `.done` 前由 `skills/gwas-pipeline/scripts/gwas_verify.py` 校验。
 > 门禁失败时脚本写 `.failed` 而不写 `.done`，编排层据此停止推进；报告落在
