@@ -574,6 +574,7 @@ def genotype_inputs(args, params, *, resume=False):
 
 
 def stage_evidence_files(report):
+    yield from report.get("annotation_files", [])
     yield from report.get("design_files", [])
     yield from report.get("analysis_files", [])
     yield from report.get("association_files", [])
@@ -1596,6 +1597,27 @@ def verify_visualization(args, rep):
 # --------------------------------------------------------------------------- #
 # Stage S5：LD block
 # --------------------------------------------------------------------------- #
+
+@stage("06_functional_annotation")
+def verify_annotation(args, rep):
+    from locus_evidence import pipeline_inputs, verify
+    root = Path(args.run_dir)
+    params = read_object(root / "run.params.json")
+    out = root / "out" / "annotation"
+    try:
+        path, cfg, extra = pipeline_inputs(root, params)
+        upstream = read_object(extra[0])["significance"]
+        if significance_sources(args, required=True) != upstream["specifications"]:
+            raise ValueError("S4 模型或阈值与当前方案不同")
+        result = verify(path, cfg, extra, out)
+        rep.extras["annotation_files"] = result["inputs"] + [
+            file_id(out / name) for name in ("evidence.json", "responses.json", "candidates.tsv", "report.md")]
+        missing = len(result["gaps"]) + sum(len(s["gaps"]) for s in result["sites"])
+        rep.add("locus.evidence", "hard", True, f"{len(result['sites'])} 个性状位点已逐项重建")
+        rep.add("locus.coverage", "warn", not missing, f"证据缺口 {missing} 项，见 report.md")
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+        rep.incomplete("locus.evidence", str(exc))
+
 
 @stage("05_ld_block")
 def verify_ld_block(args, rep):

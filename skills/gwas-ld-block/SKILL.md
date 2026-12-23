@@ -5,7 +5,7 @@ description: >
   (region LD blocks, -Region/-InGWAS/-InGFF/-TopSite, ShowLDSVG for SVG rendering)
   and Haploview (ped/info per-chrom, GAB block output) to delimit LD blocks and
   annotate candidate genes. Includes SVG→PNG conversion with ImageMagick convert.
-  Stage 5 (final) of the GWAS pipeline. Called by the orchestration
+  Stage 5 of the GWAS pipeline. Called by the orchestration
   skill (gwas-pipeline). 当用户提到 LD block、LDBlockShow、Haploview、连锁不平衡、LD区段、
   候选基因、Block、单倍型 — match this skill.
 allowed-tools:
@@ -16,6 +16,8 @@ allowed-tools:
 ---
 
 # 区域 LD Block + 候选基因分析 — Stage S5
+
+区间重叠只能支持位置候选。需要解释生物学功能时交给 S6 `gwas-functional-annotation`，保留本阶段组装、区间和原始 GFF 来源。
 
 对显著位点所在候选区域做连锁不平衡（LD）Block 分析，定位 LD 区段并采用
 GFF 注释候选基因。LDBlockShow 能同时把 GWAS 的 -log10 P 与基因模型叠加到

@@ -123,6 +123,7 @@ class ToolSet:
         # 网页端：后台任务启动后登记给会话，供看门狗在进程结束后主动汇报
         self.on_bg_start = None
         self.learning = None
+        self.gwas_request = None
         self.report_only = False
         self.background_handoff = None
         # 安全红线（用户 2026-11-10 裁定）：本 Agent 不执行任何删除操作；
@@ -164,6 +165,8 @@ class ToolSet:
         schemas = self.registry_tools.schemas(allowed)
         if self.report_only:
             return [schema for schema in schemas if schema["name"] in REPORT_TOOLS]
+        if self.gwas_request:
+            return [self._tools["Skill"].api_schema, self.gwas_request.tool.api_schema]
         return schemas
 
     def begin_turn(self) -> None:
@@ -222,7 +225,7 @@ class ToolSet:
     def execute(self, name: str, args: dict) -> ToolResult:
         if self.report_only and name not in REPORT_TOOLS:
             return ToolResult("后台汇报只能读取结果，不能执行下一阶段。", True)
-        tool = self.registry_tools.get(name)
+        tool = self.gwas_request.tool if self.gwas_request and name=="GWAS" else self.registry_tools.get(name)
         if tool is None:
             return ToolResult(f"未知工具 {name}", True)
         # M6：executor 前按 schema 做输入校验，畸形参数直接返回结构化报错让模型自纠
@@ -275,7 +278,12 @@ class ToolSet:
                     if ans not in ("y", "yes"):
                         return ToolResult("用户拒绝执行该操作。", True)
         # M11：幂等去重——只对有副作用工具、且仅在真正执行前生效（默认关）
-        idem_key, idem_hit = self.idempotency.check(name, args)
+        # GWAS reads and verifies its own stage receipts. A cached status from
+        # before an analysis must never replace a fresh filesystem check.
+        if self.gwas_request and name == "Bash":
+            idem_key, idem_hit = None, None
+        else:
+            idem_key, idem_hit = self.idempotency.check(name, args)
         if idem_hit is not None:
             return self.idempotency.render(name, idem_hit)
         try:
@@ -293,7 +301,10 @@ class ToolSet:
             if isinstance(replaced, ToolResult):
                 result = replaced
         # M7：超长结果落盘转存（默认关；开启后返回可继续 Read 的引用）
-        if result is not None and not result.is_error:
+        # Fixed GWAS replies carry next/complete and are size-bounded by the runner.
+        # Spilling them would require Read, which this scoped toolset cannot use.
+        if result is not None and not result.is_error and not (
+                self.gwas_request and name in ("GWAS", "Bash", "Skill")):
             result = self._maybe_spill(name, result)
         return result
 
@@ -334,6 +345,8 @@ class ToolSet:
                 return ToolResult(
                     f"没有名为 `{name}` 的 skill。可用：\n" + self._skill_help(), True)
             instructions = skill.instructions()
+            if self.gwas_request and name == "gwas-pipeline":
+                instructions = instructions.split("<!-- interactive-gwas -->", 1)[0]
             hints = self.learning.prevention(name) if self.learning else ""
             if hints:
                 instructions += "\n\n本项目相关校验经验（先核对本轮证据）：\n" + hints
@@ -376,7 +389,11 @@ class ToolSet:
             if attempt:
                 kw["env"] = self.learning.environment(attempt)
             try:
-                proc = subprocess.run(argv, capture_output=True, text=True, **kw)
+                if self.gwas_request:
+                    from .gwas import run_cancellable
+                    proc = run_cancellable(argv, kw, self.gwas_request.cancel)
+                else:
+                    proc = subprocess.run(argv, capture_output=True, text=True, **kw)
             except subprocess.TimeoutExpired:
                 res = ToolResult(f"命令超时（>{timeout}s）：\n$ {command}", True)
                 res.meta = {"duration_ms": int((time.monotonic() - t0) * 1000), "timed_out": True}
@@ -403,6 +420,9 @@ class ToolSet:
                 kind = category(diagnostic) if proc.returncode else None
                 note = self.learning.observe(attempt, kind, exit_code=proc.returncode,
                                              signal=signature(diagnostic, proc.returncode) if kind else "")
+                if kind and proc.returncode > 0 and (kind != "runtime" or attempt.get("script")
+                                                     or "校验失败（check-" in note):
+                    tr.meta["repair_issue"] = kind
                 if note:
                     tr.content += "\n" + note
             return tr
@@ -555,7 +575,7 @@ class ToolSet:
             content = str(args.get("content", ""))
             issue, advice = self.learning.check_script(path, content) if self.learning else ("", "")
             if issue:
-                return ToolResult(issue, True)
+                return ToolResult(issue, True, meta={"repair_issue": "draft_syntax"})
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
@@ -603,7 +623,7 @@ class ToolSet:
             new_text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
             issue, advice = self.learning.check_script(path, new_text) if self.learning else ("", "")
             if issue:
-                return ToolResult(issue, True)
+                return ToolResult(issue, True, meta={"repair_issue": "draft_syntax"})
             try:
                 path.write_text(new_text, encoding="utf-8")
             except OSError as e:

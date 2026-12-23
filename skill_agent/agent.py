@@ -53,7 +53,9 @@ def _system_prompt(cfg: Config, listing: str,
    （解析输入、生成脚本、运行命令、产出文件）。自动可调=✓ 的才能主动调用；否则需用户显式要求。
 2. 编排类 skill（`wgs-expressive-pipeline`、`gwas-pipeline`）会指示你继续调用对应的子 skill，
    逐阶段推进；你随时可按需再 `Skill(...)` 取回子 skill 的实现细节。
-3. **重要不变量**：编排管线（WGS / GWAS）每阶段必须「先生成脚本 → 征得用户同意 → 再执行」。
+3. **重要不变量**：交互编排管线（WGS / GWAS）每阶段必须「先生成脚本 → 征得用户同意 → 再执行」。
+   仅用户本轮直接输入 /gwas-run 清单路径并已开放 GWAS 工具时，按固定清单授权执行内置阶段。
+   普通请求可帮助准备清单，模型不能代用户调用该入口或自行改变已授权范围。
    交互模式下用简短文字把要执行的脚本/命令展示出来，然后停下来等用户回答。后台长任务用
    Bash background=true（nohup + .done/.pid）启动后**立即结束本轮**；不要用 sleep/TaskOutput
    轮询等待（任务结束后看门狗会自动起一轮汇报，用户也可以继续对话）。
@@ -166,6 +168,7 @@ class Agent:
         self.client.cancel_event = self.cancel_event
         self._usage = _new_usage(self.cfg.model)   # 每轮用户请求重置用量累计
         self._last_stop = None
+        self.batch_complete = None
         # M11：幂等去重按「一次用户请求」为界（run 级），跨请求不残留
         guard = getattr(self.tools, "idempotency", None)
         if guard is not None:
@@ -180,6 +183,30 @@ class Agent:
                 if on_delta:
                     on_delta(final)
                 return final
+            if user_text.strip().split(maxsplit=1)[:1] == ["/gwas-run"]:
+                from .gwas import GWASRequest
+                from .tools import ToolError
+                self.batch_complete = False
+                if not isinstance(self.tools, ToolSet) or self.tools.report_only:
+                    return "当前会话不能启动 GWAS。"
+                try:
+                    request = GWASRequest(self.tools, user_text.strip()[len("/gwas-run"):].strip(), self.cancel_event)
+                except (OSError, ToolError, ValueError) as exc:
+                    reply = f"GWAS 未启动，{exc}"
+                    self.record_reply(reply)
+                    return reply
+                self.tools.gwas_request = request
+                try:
+                    final = self._run(on_delta=on_delta, on_thinking=on_thinking)
+                    self.batch_complete = request.completed
+                    if not request.completed:
+                        notice = "\n\nGWAS 最终报告尚未通过校验，本轮不能认定完成。"
+                        if on_delta:
+                            on_delta(notice)
+                        final += notice
+                    return final
+                finally:
+                    self.tools.gwas_request = None
             return self._run(on_delta=on_delta, on_thinking=on_thinking)
         except RequestCancelled:
             self.record_reply(CANCELLED_REPLY)
@@ -197,8 +224,9 @@ class Agent:
     def _run(self, on_delta=None, on_thinking=None) -> str:
         budget = self._init_budget()
         learning = getattr(self.tools, "learning", None)
-        prevention = learning.prevention() if learning else ""
         self._guard_halted = False
+        self._repair_issue = ""
+        self._last_failure = None, 0
         if self.loopguard is not None:
             self.loopguard.reset()
         # 用 while True + 顶部判上限，而不是 for range(max_turns)：轮次上限可以被
@@ -238,12 +266,24 @@ class Agent:
             core = self.memory.get_core() if self.memory else ""
             recall = self._recall_for_context()
             system = _system_prompt(self.cfg, self.registry.listing(), core, recall)
+            if getattr(self.tools, "gwas_request", None):
+                from .gwas import PROMPT
+                system += PROMPT
             if learning:
+                # 同一轮的上一条工具结果可能刚写入校验教训。
+                prevention = learning.prevention()
+                if self._repair_issue:
+                    from .learning import TIPS
+                    issue = self._repair_issue
+                    system += f"\nRIS 本轮纠错（{issue}）：{TIPS[issue]}"
+                    system += (" 现在根据失败证据在原授权范围内修正并复核。草稿未写入时重交完整修正版，"
+                               "禁止运行旧文件。缺数据、缺权限或需科研判断时停下并说明，不得盲目重试。")
+                    self._repair_issue = ""
                 system += ("\n脚本出错时先查证根因，再修改。已获准验证改动时，以相同命令运行，"
                            "在 Bash.repair_summary 中简述实际修改（不含用户数据或凭证）。"
                            "不要为了积累经验而重跑任务。阶段校验失败时按本轮证据修正脚本并按原审批规则重验；"
                            "需复核的统计告警不等于操作失败，不能为消除告警自行删样、补造协变量或改变阈值。")
-            if prevention:
+            if learning and prevention:
                 system += ("\n本项目曾发生的错误；编写或运行相关脚本时参考。修订已有脚本前，"
                            "先用 Read 核对当前源码和该文件的历史修复说明：\n" + prevention)
             if getattr(self.tools, "report_only", False):
@@ -251,7 +291,7 @@ class Agent:
                            ".done/.verify 标记和产物；逐项说明结果和依据。"
                            "末尾用「下一步：」给出具体行动：成功时建议下一阶段或说明已完成；"
                            "失败时给排查动作，证据不足时说明要核实什么。不要重跑或启动下一阶段。")
-            elif callable(getattr(self.tools, "on_bg_start", None)):
+            elif not getattr(self.tools, "gwas_request", None) and callable(getattr(self.tools, "on_bg_start", None)):
                 system += ("\nWeb 会话中，预计耗时的分析、批处理及监测脚本均应使用 Bash 的 "
                            "background=true，并让该命令一直运行到真正的工作结束。"
                            "不要在命令内另用 nohup 或 & 启动工作后提前退出。")
@@ -314,6 +354,14 @@ class Agent:
                 self.history.append(msg)
                 self._persist(msg)
                 self._check_cancelled()
+                request = getattr(self.tools, "gwas_request", None)
+                if request and request.completed:
+                    final = request.brief
+                    self.record_reply(final)
+                    self._last_stop = classify("end_turn", [{"type": "text", "text": final}])
+                    if on_delta:
+                        on_delta(final)
+                    return final
                 task_id = getattr(self.tools, "background_handoff", None)
                 if task_id:
                     final = f"后台任务 {task_id} 已启动。你可以继续对话；任务结束后，我会在这里汇报结果和下一步。"
@@ -326,6 +374,12 @@ class Agent:
                     return final
                 if self._guard_halted:
                     return "（已熔断：检测到无进展循环，已停止。）"
+                if self._repair_issue and self._last_failure[1] >= 3:
+                    final = f"同一操作连续出现 {self._repair_issue}，已停止自动纠错。请核对最近一次失败记录。"
+                    self.record_reply(final)
+                    if on_delta:
+                        on_delta(final)
+                    return final
                 continue
 
             if decision.action == StopAction.REPAIR_TRUNCATION:
@@ -483,7 +537,11 @@ class Agent:
         if para:
             outcomes.update(self._exec_parallel(para))
         for b in serial:
-            if getattr(self.tools, "background_handoff", None):
+            if getattr(self, "_repair_issue", "") and b.get("name") in ("Bash", "Write", "Edit"):
+                outcomes[b.get("id", "")] = self._tool_result_block(
+                    b.get("id", ""), ToolResult("RIS：本批前序操作未通过，已跳过。先修复并核验后再提交。", True),
+                    b.get("name", ""))
+            elif getattr(self.tools, "background_handoff", None):
                 outcomes[b.get("id", "")] = self._tool_result_block(
                     b.get("id", ""), ToolResult(BG_SKIPPED, True),
                     b.get("name", ""))
@@ -509,7 +567,23 @@ class Agent:
         if self.loopguard is not None and self._guard_halted:
             tr = ToolResult("[已熔断] 检测到无进展循环，本工具调用未执行。", True)
             return self._tool_result_block(aid, tr, name)
-        tr = self.tools.execute(name, args)
+        if getattr(self.tools, "gwas_request", None) and name not in ("Skill", "GWAS"):
+            tr = ToolResult("此轮仅授权固定清单的 GWAS 和 Skill。", True)
+        else:
+            tr = self.tools.execute(name, args)
+        if (allow_parallel_skip and tr.is_error and name in ("Bash", "Write", "Edit")
+                and getattr(self.tools, "learning", None) and not getattr(self.tools, "report_only", False)):
+            from .learning import TIPS
+            issue = (getattr(tr, "meta", None) or {}).get("repair_issue")
+            if issue in TIPS:
+                self._repair_issue = issue
+                target = (name, args.get("command") if name == "Bash" else args.get("file_path"))
+                previous, count = getattr(self, "_last_failure", (None, 0))
+                key = (issue, target)
+                count = count + 1 if key == previous else 1
+                self._last_failure = key, count
+        elif allow_parallel_skip and not tr.is_error and name in ("Bash", "Write", "Edit"):
+            self._last_failure = None, 0
         if self.on_event is not None:
             content = tr.content
             if len(content) > 4000:

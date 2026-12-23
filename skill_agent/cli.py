@@ -344,7 +344,7 @@ def _oneshot(agent: Agent, cfg: Config, prompt: str) -> int:
     if cfg.verbose:
         print(f"\n[信息] 模型轮次 {len(agent.history)} 条消息；会话日志 {cfg.session_log}")
     _finish_log(logf, agent.history, agent._last_stop)
-    return 0
+    return 1 if getattr(agent, "batch_complete", None) is False else 0
 
 
 # ---------------- REPL ----------------
@@ -368,7 +368,7 @@ def _repl(agent: Agent, cfg: Config, registry: SkillRegistry, tools: ToolSet) ->
         if line in ("/exit", "/quit"):
             print("再见。")
             break
-        if line.startswith("/"):
+        if line.startswith("/") and line.split(maxsplit=1)[0] != "/gwas-run":
             _handle_command(agent, cfg, registry, line, logf)
             continue
         delta_seen = [False]

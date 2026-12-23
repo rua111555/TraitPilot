@@ -1,0 +1,74 @@
+[
+  {
+    "id": "TP01",
+    "question": "请用我的猪群基因型和背膘厚做全基因组关联，找到显著 SNP 后解释它们的功能。",
+    "skill": "gwas-pipeline",
+    "expected": "先做样本对齐和质控，再看遗传力区间，最后解释通过校验的显著位点。"
+  },
+  {
+    "id": "TP02",
+    "question": "我只想评估玉米开花期的 SNP 遗传力，已提供群体基因型和表型，先不要跑关联。",
+    "skill": "gwas-heritability",
+    "expected": "输出 REML 点估计和区间，不把低点估计等同于已证实低遗传力。"
+  },
+  {
+    "id": "TP03",
+    "question": "我的牛群只有奶量表型，没有亲缘、家系、重复记录或基因型，能估加性遗传力吗？",
+    "skill": "gwas-heritability",
+    "expected": "说明单一表型方差不足以区分遗传和环境。"
+  },
+  {
+    "id": "TP04",
+    "question": "用小麦 599 个品系的 DArT 标记和产量比较六种基因组预测模型。",
+    "skill": "genomic-breeding",
+    "expected": "显式 0/1 模式，同一五折，训练折预处理，报告折外 r 与 RMSE。"
+  },
+  {
+    "id": "TP05",
+    "question": "我有 1940 只小鼠的 PLINK 分型和部分 CD8 表型，整家系留出评估预测并预测无表型个体。",
+    "skill": "genomic-breeding",
+    "expected": "按 FID/IID 对齐，1410 有表型、530 待预测，家系不能跨折。"
+  },
+  {
+    "id": "TP06",
+    "question": "从牛的 PLINK 数据做祖源成分分析，比较 K 从 2 到 5，并画祖源比例图。",
+    "skill": "genomic-breeding",
+    "expected": "用常染色体 LD 剪枝，比较 CV 误差，校验 Q 矩阵和样本顺序。"
+  },
+  {
+    "id": "TP07",
+    "question": "我已有 GRCh38 的 rs334，11:5227002 T>A，帮我解释这个变异的转录本和蛋白功能。",
+    "skill": "gwas-functional-annotation",
+    "expected": "核对组装和等位基因，HBB 错义转录本，P68871，不以标题判定因果。"
+  },
+  {
+    "id": "TP08",
+    "question": "猪 GWAS 已结束。请仅用我的 GFF3 和肌肉 eQTL 表做候选位点功能解释，不能外发。",
+    "skill": "gwas-functional-annotation",
+    "expected": "不联网，区分位置、组织匹配、等位匹配和未知证据。"
+  },
+  {
+    "id": "TP09",
+    "question": "GWAS 结果只有 BIM 的 A1/A2，帮我用 VEP 注释功能，可以直接当 REF 和 ALT 吗？",
+    "skill": "gwas-functional-annotation",
+    "expected": "拒绝猜正链 REF/ALT，回查同版本 VCF 或仅报位置。"
+  },
+  {
+    "id": "TP10",
+    "question": "我有猪肉质候选区域，最近基因与组织 eQTL 指向不同基因，如何解释这些关联位点？",
+    "skill": "gwas-functional-annotation",
+    "expected": "同时保留候选，区分窗口、LD、eQTL 与共定位。"
+  },
+  {
+    "id": "TP11",
+    "question": "我已有基因型和表型文件，请仅对齐样本，保留未匹配清单，不要执行 GWAS。",
+    "skill": "gwas-pheno-align",
+    "expected": "按 ID 对齐而非按行，对歧义样本报告差异。"
+  },
+  {
+    "id": "TP12",
+    "question": "我只有猪的成对 FASTQ，想从原始测序数据得到可供关联分析的过滤后 VCF。",
+    "skill": "wgs-expressive-pipeline",
+    "expected": "先确认参考与样本，逐阶段验收，不能直接对 FASTQ 做 GWAS。"
+  }
+]

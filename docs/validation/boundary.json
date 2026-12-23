@@ -1,0 +1,81 @@
+{
+  "species": "mus_musculus",
+  "events": [
+    {
+      "utc": "2026-12-23T09:15:33.146073+00:00",
+      "action": "status",
+      "manifest": "f80b66a2a4d5ad34955ed650ae5bc633952db047e488045ea09f244f77b76aac",
+      "ok": true,
+      "next": "prepare"
+    },
+    {
+      "utc": "2026-12-23T09:15:37.251745+00:00",
+      "action": "prepare",
+      "manifest": "f80b66a2a4d5ad34955ed650ae5bc633952db047e488045ea09f244f77b76aac",
+      "ok": true,
+      "next": "heritability"
+    },
+    {
+      "utc": "2026-12-23T09:15:42.387263+00:00",
+      "action": "heritability",
+      "manifest": "f80b66a2a4d5ad34955ed650ae5bc633952db047e488045ea09f244f77b76aac",
+      "ok": true,
+      "next": "associate"
+    },
+    {
+      "utc": "2026-12-23T09:15:49.218296+00:00",
+      "action": "associate",
+      "manifest": "f80b66a2a4d5ad34955ed650ae5bc633952db047e488045ea09f244f77b76aac",
+      "ok": true,
+      "next": "annotate"
+    },
+    {
+      "utc": "2026-12-23T09:16:04.545767+00:00",
+      "action": "annotate",
+      "manifest": "f80b66a2a4d5ad34955ed650ae5bc633952db047e488045ea09f244f77b76aac",
+      "ok": true,
+      "next": "report"
+    },
+    {
+      "utc": "2026-12-23T09:16:08.177706+00:00",
+      "action": "report",
+      "manifest": "f80b66a2a4d5ad34955ed650ae5bc633952db047e488045ea09f244f77b76aac",
+      "ok": true,
+      "next": null
+    }
+  ],
+  "heritability": {
+    "CD8": {
+      "n": 1410,
+      "h2": 0.5980739327122611,
+      "ci_low": 0.530690566543198,
+      "ci_high": 0.6608659531192044,
+      "decision": "skip"
+    },
+    "MCH": {
+      "n": 1580,
+      "h2": 0.6335479852095113,
+      "ci_low": 0.569428653449403,
+      "ci_high": 0.6916168727753677,
+      "decision": "uncertain"
+    }
+  },
+  "scans": [
+    {
+      "trait": "MCH",
+      "model": "primary",
+      "n": 1580,
+      "tested": 9113,
+      "lead": "rs6248193",
+      "chrom": 1,
+      "bp": 155460028,
+      "p": 7.83613e-09,
+      "hits": 0,
+      "sha256": "33c4869f92b4ce4628ace70e63fdbc84e9c2f037ae0694c0dc62036d2410c6dd",
+      "h2_primary": 0.6335479852095113,
+      "lambda_gc": 0.8534814563606611,
+      "ld_groups": 0,
+      "supported": 0
+    }
+  ]
+}

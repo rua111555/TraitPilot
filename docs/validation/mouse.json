@@ -1,0 +1,97 @@
+{
+  "species": "mus_musculus",
+  "events": [
+    {
+      "utc": "2026-12-23T09:04:20.235958+00:00",
+      "action": "status",
+      "manifest": "1f73258620e372174e463e4a2804b60e22806c8127d07a3be0843f95ad08f131",
+      "ok": true,
+      "next": "prepare"
+    },
+    {
+      "utc": "2026-12-23T09:04:23.590564+00:00",
+      "action": "prepare",
+      "manifest": "1f73258620e372174e463e4a2804b60e22806c8127d07a3be0843f95ad08f131",
+      "ok": true,
+      "next": "heritability"
+    },
+    {
+      "utc": "2026-12-23T09:04:27.797256+00:00",
+      "action": "heritability",
+      "manifest": "1f73258620e372174e463e4a2804b60e22806c8127d07a3be0843f95ad08f131",
+      "ok": true,
+      "next": "associate"
+    },
+    {
+      "utc": "2026-12-23T09:04:35.056015+00:00",
+      "action": "associate",
+      "manifest": "1f73258620e372174e463e4a2804b60e22806c8127d07a3be0843f95ad08f131",
+      "ok": true,
+      "next": "annotate"
+    },
+    {
+      "utc": "2026-12-23T09:04:49.147889+00:00",
+      "action": "annotate",
+      "manifest": "1f73258620e372174e463e4a2804b60e22806c8127d07a3be0843f95ad08f131",
+      "ok": true,
+      "next": "report"
+    },
+    {
+      "utc": "2026-12-23T09:07:02.993253+00:00",
+      "action": "report",
+      "manifest": "1f73258620e372174e463e4a2804b60e22806c8127d07a3be0843f95ad08f131",
+      "ok": true,
+      "next": null
+    }
+  ],
+  "heritability": {
+    "CD8": {
+      "n": 1410,
+      "h2": 0.5980739327122611,
+      "ci_low": 0.530690566543198,
+      "ci_high": 0.6608659531192044,
+      "decision": "continue"
+    },
+    "MCH": {
+      "n": 1580,
+      "h2": 0.6335479852095113,
+      "ci_low": 0.569428653449403,
+      "ci_high": 0.6916168727753677,
+      "decision": "continue"
+    }
+  },
+  "scans": [
+    {
+      "trait": "CD8",
+      "model": "primary",
+      "n": 1410,
+      "tested": 9113,
+      "lead": "rs13482968",
+      "chrom": 17,
+      "bp": 37131683,
+      "p": 2.47166e-15,
+      "hits": 20,
+      "sha256": "c1dce6ef2550e5d3ebb0699439194faaff6813c149d22e162f4154de9e68c211",
+      "h2_primary": 0.5980739327122611,
+      "lambda_gc": 0.77637320853265,
+      "ld_groups": 7,
+      "supported": 1
+    },
+    {
+      "trait": "MCH",
+      "model": "primary",
+      "n": 1580,
+      "tested": 9113,
+      "lead": "rs6248193",
+      "chrom": 1,
+      "bp": 155460028,
+      "p": 7.83613e-09,
+      "hits": 3,
+      "sha256": "33c4869f92b4ce4628ace70e63fdbc84e9c2f037ae0694c0dc62036d2410c6dd",
+      "h2_primary": 0.6335479852095113,
+      "lambda_gc": 0.8534814563606611,
+      "ld_groups": 3,
+      "supported": 3
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 """Project verifier checks onto fixed, non-identifying learning categories."""
 
 _CHECKS = {
+    "locus.evidence": "locus", "breeding.validation": "breeding",
     "analysis.plan": "design", "analysis.comparison": "comparison", "analysis.sample_count": "cohort",
     "covariates.imputed": "imputation", "out.alignment": "cohort", "analysis.freshness": "provenance",
     "samples.cohort": "cohort", "samples_vs_vcf": "cohort", "cohort_sample_set": "cohort",
