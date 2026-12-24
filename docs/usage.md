@@ -1,10 +1,22 @@
 # TraitPilot 使用文档
 
+## v0.11.0 如何使用新增复核
+
+有分型和表型时，仍从 `/gwas-run study.json` 开始。无需额外指令即可回查先导位点。按数据条件在原清单中增加以下配置，未提供的文件键直接省略。
+
+| 已有材料 | 如何启用 | 需要核对的内容 |
+|---|---|---|
+| 原始分型、图像和参照记录 | 使用 `annotation.vcf` 及可选的 `review.trace` | 个体匹配、分型质量、极端表型及原峰复算 |
+| 同物种基因集与可检验背景 | 使用 `review.gmt` 和 `review.background` | 映射覆盖、LD 分组、校正后的通路与跳过原因 |
+| 待核验的机制假说或已核实的文献记录 | 使用 `review.claims` 和 `review.facts` | 证据是否支持该基因、变异和性状之间的具体关系 |
+
+打开运行目录中的 `report/report.md`，按性状进入对应的 `review.md`。包含个体信息的 `review.json` 用于本地追溯。公开富集和 NCBI 检索默认关闭，分别使用 `review.online`、`review.gene_online` 授权。仅有基因列表或旧注释结果时，可直接使用[独立分析与快照复核命令](biological-review.md)。另见[对照实验与局限](validation/biological-review.md)。
+
 已有 PLINK 三件套和明确的数量性状设计时，可使用[清单模式](../skills/gwas-pipeline/batch.md)。CLI 或 Web 直接输入 `/gwas-run study.json`，授权本次清单内的固定步骤。普通对话仍逐阶段审批。参阅[架构、流程与实测](traitpilot-briefing.md)。
 
 > 本机自研、**自包含**的单 Agent harness：技能放在本仓库 [`skills/`](../skills/)，
 > 配置从本目录 `config.json` 读取——**不依赖 Claude Code**。
-> 自带 22 个技能（WGS / GWAS 两大管线，含表型提取、表型-基因型对齐、SNP 遗传力筛查、位点注释和基因组选择）。入口在仓库根 `agent/`。参见 [育种与注释实测](bole-benchmarks.md)。
+> 自带 24 个技能（WGS / GWAS 两大管线，含表型提取、表型-基因型对齐、SNP 遗传力筛查、位点注释和基因组选择）。入口在仓库根 `agent/`。参见 [育种与注释实测](bole-benchmarks.md)。
 >
 > 本文覆盖：安装与凭证、版本号、三种入口、全部命令行参数、环境变量、REPL 命令、Web 前端、
 > 12 个可选 harness 能力、技能机制、端到端示例、故障排查。
@@ -43,7 +55,7 @@ conda run -n Agent python -c "import httpx, yaml, flask; print('ok')"   # 确认
 > 用哪套解释器都行（`Agent` 环境 / base / 系统 python3 均可），只要装了这三个包。本项目的
 > `start_web.sh` 会优先挑 `Agent` 环境的解释器。
 
-> ⚠️ 这三个包**只够 Agent 本体**（对话 / 读技能 / 执行 Bash）。自带 22 个技能背后还有三套 conda
+> ⚠️ 这三个包**只够 Agent 本体**（对话 / 读技能 / 执行 Bash）。自带 24 个技能背后还有三套 conda
 > 环境（`Agent` / `r-gwas` / `Phenotype`）、若干独立二进制与数据文件。
 > **一键安装**：`bash environment/install.sh`（`--list` 先看规格）；
 > **完整清单**见 [`environment/README.md`](../environment/README.md)；
@@ -551,10 +563,11 @@ python3 -m skill_agent chat --trace
 · `Read` · `Write` · `Edit` · `Glob` · `Grep`（优先 rg，本机无 rg 时纯 Python 回退）· `TaskOutput`。
 可选挂载：`TodoWrite`（`--todo`）、`Search`/`RepoMap`（`--retrieval`）、插件工具（`--plugin-dir`）。
 
-### 自带技能（22 个）
+### 自带技能（24 个）
 
 - **WGS**：`wgs-expressive-pipeline`（编排） + `wgs-express-server-detect` / `-params-propose` / `-fastp-qc` / `-align-sort` / `-markdup-bqsr` / `-haplotypecaller` / `-joint-genotyping` / `-filtering`
 - **GWAS**：`gwas-pipeline`（编排） + `gwas-format-convert` / **`gwas-pheno-align`（S0.2 表型对齐）** / `-qc-filter` / `-kinship-pca` / **`gwas-heritability`（S1.5 遗传力筛查）** / `-gemma` / `-mvp` / `-visualization` / `-ld-block`
+- **生物学复核**　`gwas-gene-set-analysis`、`gwas-biological-verification`。参见[配置、证据表和回查说明](biological-review.md)。
 - **表型**：`phenotype-extract`
 - **位点证据与育种**：`gwas-functional-annotation`（S6）、`genomic-breeding`（群体结构与基因组选择）
 

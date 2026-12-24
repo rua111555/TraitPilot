@@ -1,4 +1,12 @@
-# 公开验证记录 · v0.10.0
+# TraitPilot 验证记录
+
+## v0.11.0 生物学解释与个体复核
+
+[完整验收报告](biological-review.md) · [逐模型指标和配对试验结果](biological-review.json) · [使用和复测方法](../biological-review.md)
+
+本轮分别评估了 1,106 个公开基因集、10 组限定候选的模型盲测、三份自主运行清单和七性状历史快照。参考表一致性、统计稳健性与程序执行成功率分别报告。
+
+## v0.10.0 历史验收
 
 [汇报与结论](../traitpilot-briefing.md) · [自有数据清单](../../skills/gwas-pipeline/batch.md) · [试验启动器](../../benchmarks/autonomous.py) · [离线审计器](../../benchmarks/audit_autonomous.py)
 

@@ -12,6 +12,19 @@
 
 ---
 
+## [0.11.0] — 2026-12-24
+
+### 新增
+
+- 增加 `gwas-gene-set-analysis` 和 `gwas-biological-verification`，共 24 个内置技能。S6 生成逐条核验记录和可读报告，区分证据支持、冲突、查询失败和未获支持的推断。
+- 支持同物种 GMT 和经授权的 g:Profiler 富集。GWAS 需要提供可检验背景和实际 LD 分组。基因功能缺失时可授权补查 NCBI Gene，有明确检索词时可补查 PubMed。
+- 清单自动回查先导位点分型和表型。提供原组装 VCF 时核对 GT、DP、GQ。主峰出现高影响个体时可自动进行事后单个体排除复算，保留原始关联表。
+- 增加 [GeneAgent 基准、配对盲测与历史数据验收](docs/validation/biological-review.md)，更新[项目汇报](docs/traitpilot-briefing.md)及跨物种分析示例。
+
+### 升级说明
+
+原有 `/gwas-run` 入口不变。新增的公开基因集查询与单基因检索分别由 `review.online` 和 `review.gene_online` 控制，默认均关闭。旧清单继续沿用已验证结果。需要复核历史结果时参阅[配置与离线复查](docs/biological-review.md)。
+
 ## [0.10.0] — 2026-12-23
 
 - 新增明确授权的 `/gwas-run` 清单模式。按样本键对齐数量性状，复用 SNP 遗传力筛查，执行 GCTA MLMA、分片核对、LD 分组、位点解释、敏感性分析和可选公开统计对照。保留原来的交互式 GWAS 路径。

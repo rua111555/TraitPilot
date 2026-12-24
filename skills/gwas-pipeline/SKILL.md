@@ -43,6 +43,7 @@ allowed-tools:
 | S4 | `gwas-visualization` | CMplot / MVP.Report 曼哈顿/QQ/密度/圈图 + 显著位点提取 |
 | S5 | `gwas-ld-block` | LDBlockShow / Haploview 区域 LD block + 区间基因 |
 | S6 | `gwas-functional-annotation` | 从已核验的 S4 显著位点并集解读转录本、功能、QTL、组织证据和文献 |
+| S6 复核 | `gwas-gene-set-analysis`、`gwas-biological-verification` | 回查个体、检验候选集通路、逐条校正生物学解释。只在具备 LD 和可检验背景时报告富集 |
 
 完整 GWAS 有显著位点时主动加载 S6。S5 是局部 LD 分析，缺少 LD 区间不阻止 S6。先核对物种、组装和可用资源，默认离线。缺少资料时报告待补项，不得编造功能或把未注释写成阴性。需要种质评价、祖源或基因组选择时另调 `genomic-breeding`，预测分支不使用全队列显著位点做特征选择。
 
@@ -189,6 +190,7 @@ S0 完成后及恢复时运行 `python "$VERIFIER" --stage 00_format_convert --r
 | `significance_sources` | S4 的全部模型清单，每项包含 trait、label、path 及可选 p_column、threshold |
 | `gff` / `assembly_report` | S5 的原始 GFF3 和 NCBI 染色体编号映射 |
 | `annotation` | S6 配置对象，按 `gwas-functional-annotation` 登记 species、assembly 和资源路径 |
+| `review` | [回查与证据复核](../../docs/biological-review.md)。默认离线，个体信息只留在本地 |
 | `source` / `sig_file` / `sig_thresh` / `images_dir` | S4：上游结果、显著位点清单、阈值（默认 `0.05/n`）、图片目录 |
 | `region` / `region_gt` | S4/S5：`chr:start-end` 与区域基因型文件 |
 | `out_prefix` / `top_site` | S5：LDBlockShow 输出前缀与峰顶位点 |

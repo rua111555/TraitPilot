@@ -8,6 +8,8 @@ allowed-tools: [Read, Write, Bash, Grep, TaskOutput]
 
 # S6 位点证据
 
+本阶段自动生成 `review.md` 和 `review.json`。汇报前检查个体质量与敏感性，按 `gwas-gene-set-analysis` 解读通路，按 `gwas-biological-verification` 将待写的机制拆为可核验陈述并剔除过度推断。交互管线的 `review` 与 `annotation` 同级。独立模式在配置 JSON 中加 `review`。两类新增联网均需分别授权，详见[配置](../../docs/biological-review.md)。
+
 在[清单模式](../gwas-pipeline/batch.md)下，已知组装可做本地位置注释。旧组装不明时只对明确授权且经 rsID 和等位集合核实的位点使用目标组装。报告分别列出输入和注释坐标。查不到主峰时标记缺口，不能用其他 LD 代表的基因代替。查询额度先用于变异后果，再补蛋白和文献。
 
 汇报时逐位点保留 SNP 编号、候选基因、相关转录本编号、氨基酸改变和 UniProt accession。单个位点的书面摘要用原参数加 `--check-summary 摘要文件` 离线核对标识，缺失就回查报告并补正。无文件的对话逐项自查。分开写已查到的事实、待验证的机制和证据局限。没有等位基因效应或实验数据时不得猜增减方向。不能仅凭并列品种名推断是杂交组合，也不能把基因级检索结果说成该变异的重复验证。

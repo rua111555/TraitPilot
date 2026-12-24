@@ -123,7 +123,7 @@ class Plan:
         keys(
             c,
             "species assembly autosomes bfile grm traits qc threads shards pcs annotation h2_threshold "
-            "significance sensitivity allow_missing missing sha256",
+            "significance sensitivity allow_missing missing sha256 review",
         )
         self.root = self.path.with_suffix(".run")
         self.check(self.root)
@@ -180,6 +180,15 @@ class Plan:
         bounded(self.ann.get("max_leads", 5), 1, 200, "max_leads")
         bounded(self.ann.get("flank_bp", 0), 0, 5000000, "flank_bp")
         self.files = []
+        from biological_review import FILES, validate
+        self.review = c.get("review", {})
+        validate(self.review)
+        require("literature_term" not in self.review,"清单检索词应填在各性状的 literature_term")
+        for k in FILES:
+            if k in self.review:
+                resolved = self.resolve(self.review[k])
+                self.files.append(resolved)
+                self.review[k] = str(resolved)
         self.raw = self.resolve(c["bfile"])
         self.files.extend(self.check(path_for(self.raw, e)) for e in ("bed", "bim", "fam"))
         self.prefix = self.root / "prepare/panel"

@@ -1601,6 +1601,7 @@ def verify_visualization(args, rep):
 @stage("06_functional_annotation")
 def verify_annotation(args, rep):
     from locus_evidence import pipeline_inputs, verify
+    from biological_review import post_annotation
     root = Path(args.run_dir)
     params = read_object(root / "run.params.json")
     out = root / "out" / "annotation"
@@ -1612,6 +1613,9 @@ def verify_annotation(args, rep):
         result = verify(path, cfg, extra, out)
         rep.extras["annotation_files"] = result["inputs"] + [
             file_id(out / name) for name in ("evidence.json", "responses.json", "candidates.tsv", "report.md")]
+        rep.extras["annotation_files"].extend(
+            post_annotation(result, path, out, params.get("review", {}), root, check=True))
+        rep.add("locus.review", "hard", True, "逐条解释、个体与富集证据已重建")
         missing = len(result["gaps"]) + sum(len(s["gaps"]) for s in result["sites"])
         rep.add("locus.evidence", "hard", True, f"{len(result['sites'])} 个性状位点已逐项重建")
         rep.add("locus.coverage", "warn", not missing, f"证据缺口 {missing} 项，见 report.md")

@@ -9,8 +9,10 @@ import numpy as np
 import pandas as pd
 from scipy.stats import chi2
 
-from batch_design import path_for, read_table, samples, read_object, save, require
+from batch_design import path_for, read_table, samples, read_object, save, require, run
 from batch_association import read_mlma
+from lead_audit import audit
+import biological_review as biology
 from functional_sources import Sources, ENSEMBL
 import locus_evidence
 
@@ -87,6 +89,69 @@ def map_rsid(source, row):
 
 def signal(t, row, coords):
     return dict(trait=t, snp=row.SNP, significant_p_by_model=str(row.p), **coords)
+
+
+def sensitivity(plan, t, model, d, lead, selected):
+    """Post hoc diagnostic, same GRM, covariates and SNP. Never replace the primary result."""
+    src = plan.root / "prepare" / t
+    n = len(read_table(src / "pheno.tsv"))
+    if n < 6:
+        return dict(reason="样本过少，未复算")
+    remove = d / "excluded_for_check.txt"
+    remove.write_text(selected["fid"] + "\t" + selected["iid"] + "\n")
+    remove.chmod(0o600)
+    variants = d / "check_snps.txt"
+    # Some GCTA builds require more than one marker when loading the panel.
+    with path_for(plan.prefix, "bim").open() as f:
+        ids = [line.split()[1] for _, line in zip(range(2), f)]
+    variants.write_text("\n".join(dict.fromkeys([lead, *ids])) + "\n")
+    args = [
+        "gcta64",
+        "--mlma",
+        "--bfile",
+        plan.prefix,
+        "--grm",
+        plan.grm,
+        "--pheno",
+        src / "pheno.txt",
+        "--remove",
+        remove,
+        "--extract",
+        variants,
+        "--autosome-num",
+        plan.autosomes,
+        "--thread-num",
+        1,
+        "--out",
+        d / "leave_one",
+    ]
+    for option, path in [("--covar", src / "covar.txt"), ("--qcovar", src / (model + ".qcov"))]:
+        if path.exists():
+            args.extend([option, path])
+    log = d / "leave_one.stdout"
+    run(args, log)
+    require(
+        re.search(rf"(?m)^{n - 1} individuals are in common\b", log.read_text(errors="replace")),
+        "单个体排除复算样本量不符",
+    )
+    test = read_mlma(d / "leave_one.mlma")
+    row = test[test.SNP == lead]
+    if row.empty:
+        return dict(reason="排除后原峰不可检验")
+    original = read_object(plan.root / "associate/summary.json")[t][model]
+    require(
+        (int(row.iloc[0].Chr), int(row.iloc[0].bp)) == (original["chrom"], original["bp"]),
+        "单个体排除复算坐标不一致",
+    )
+    p = float(row.iloc[0].p)
+    rule, level = next(iter(original["rule"].items()))
+    cutoff = level / original["tested"] if rule == "bonferroni" else level
+    decision = (
+        "仅报告 P，局部复算无法重估 BH"
+        if rule == "bh"
+        else ("仍达到原阈值" if p < cutoff else "不再达到原阈值，信号对单个体敏感")
+    )
+    return dict(snp=lead, n=n - 1, p=p, decision=decision)
 
 
 def evidence(plan, t, model, d, hits):
@@ -196,7 +261,41 @@ def evidence(plan, t, model, d, hits):
             )
     if len(mapped) < len(hits):
         gaps.append("部分过线标记未作位置注释，见查询范围与映射记录")
+    lead_sites = [dict(snp=r.SNP, chrom=r.Chr, pos=r.bp) for r in leads.itertuples()]
+    audits = audit(
+        plan.prefix,
+        plan.root / "prepare" / t / "pheno.tsv",
+        t,
+        lead_sites,
+        plan.cfg["assembly"],
+        None if plan.remap else ann.get("vcf"),
+        plan.review.get("trace"),
+    )
+    if audits and audits[0].get("selected"):
+        first = audits[0]["selected"][0]
+        if "表型极值" in first["flags"] or len(first["flags"]) > 1:
+            if audits[0]["descriptive_only"]["leave_one_slope"] is None:
+                audits[0]["sensitivity"] = dict(reason="排除后缺少足够有效分型或剂量无变异，原峰不可检验")
+            else:
+                audits[0]["sensitivity"] = sensitivity(plan, t, model, d, audits[0]["snp"], first)
+    groups = dict(zip(hits.SNP, hits.ld_lead))
+    review_config = dict(plan.review)
+    if plan.traits[t].get("literature_term"):
+        review_config["literature_term"] = plan.traits[t]["literature_term"]
+    args = (plan.cfg["species"], core["assembly"], t, views, groups, audits, review_config)
+    result = biology.review(*args)
+    biology.store(d, [result])
+    biology.store(
+        d,
+        [
+            biology.review(
+                *args, replay=result["enrichment"]["responses"], gene_replay=result["gene_responses"]
+            )
+        ],
+        check=True,
+    )
     return dict(
+        review=biology.summary(result),
         hits=len(hits),
         ld_groups=len(leads),
         submitted=len(mapped),
@@ -288,6 +387,8 @@ def report(plan, folder):
             inflation = plot(test, folder / name, t + " / " + model)
             lead = ev["leads"].get(stats["lead"])
             result[t][model] = dict(
+                review=ev.get("review"),
+                review_brief=biology.brief(ev["review"]) if ev.get("review") else None,
                 scan=stats,
                 comparison=paired,
                 ld_groups=ev["ld_groups"],
@@ -311,6 +412,11 @@ def report(plan, folder):
                     f"![Manhattan & QQ]({name})",
                 ]
             )
+            if ev.get("review"):
+                lines += [
+                    biology.brief(ev["review"]),
+                    f"[逐条证据、分型和富集回查](../annotate/{t}/{model}/review.md)",
+                ]
             if paired:
                 lines.append(
                     f"同坐标 {paired['matched']}，同峰 {paired['same_peak']}，全表相关 {paired['full_r']}，"

@@ -1,0 +1,562 @@
+{
+  "geneagent_revision": "88fd1adb40dce9545bde5b904ef3a628c09d747c",
+  "geneagent": {
+    "library_sha256": "cfe1adc75aa3137ba74c1b35a3098e88ea1708b204e5edfd788092b7ef5c08f8",
+    "background": 10489,
+    "terms": 1818,
+    "datasets": {
+      "GO": {
+        "sets": 1000,
+        "testable": 925,
+        "raw_any": 915,
+        "retained_any": 740,
+        "raw_terms": 50057,
+        "retained_terms": 22798
+      },
+      "NeST": {
+        "sets": 50,
+        "testable": 50,
+        "raw_any": 50,
+        "retained_any": 48,
+        "raw_terms": 5183,
+        "retained_terms": 3582
+      },
+      "MSigDB": {
+        "sets": 56,
+        "testable": 56,
+        "raw_any": 56,
+        "retained_any": 55,
+        "raw_terms": 6381,
+        "retained_terms": 3547
+      }
+    },
+    "msigdb_reactome": {
+      "raw": {
+        "shared": 2195,
+        "predicted": 6381,
+        "reference": 2233,
+        "hit_sets": 55,
+        "precision": 0.3439899702241028,
+        "recall": 0.9829825347066726
+      },
+      "verified": {
+        "shared": 2155,
+        "predicted": 3547,
+        "reference": 2233,
+        "hit_sets": 54,
+        "precision": 0.6075556808570624,
+        "recall": 0.9650694133452754
+      }
+    },
+    "predictions_sha256": "0424a4facab9a733d277bc4ef7c8edc5186a374d281eaee7f81ba955d3c0118d"
+  },
+  "model_trial": {
+    "model": "DSv4-flash",
+    "cases": 10,
+    "raw": {
+      "selected": 43,
+      "matched": 28
+    },
+    "kept": {
+      "selected": 29,
+      "matched": 27
+    }
+  },
+  "paired": [
+    {
+      "case": 0,
+      "raw": [
+        "REAC:R-HSA-2980766",
+        "REAC:R-HSA-2995383",
+        "REAC:R-HSA-2995410"
+      ],
+      "kept": [
+        "REAC:R-HSA-2995383"
+      ]
+    },
+    {
+      "case": 1,
+      "raw": [
+        "REAC:R-HSA-9033241",
+        "REAC:R-HSA-9603798",
+        "REAC:R-HSA-9609507"
+      ],
+      "kept": [
+        "REAC:R-HSA-9033241",
+        "REAC:R-HSA-9603798",
+        "REAC:R-HSA-9609507"
+      ]
+    },
+    {
+      "case": 2,
+      "raw": [
+        "REAC:R-HSA-1430728",
+        "REAC:R-HSA-70171",
+        "REAC:R-HSA-70263",
+        "REAC:R-HSA-70326",
+        "REAC:R-HSA-71387"
+      ],
+      "kept": [
+        "REAC:R-HSA-1430728",
+        "REAC:R-HSA-70171",
+        "REAC:R-HSA-70263",
+        "REAC:R-HSA-70326",
+        "REAC:R-HSA-71387"
+      ]
+    },
+    {
+      "case": 3,
+      "raw": [
+        "REAC:R-HSA-9619665",
+        "REAC:R-HSA-9675108"
+      ],
+      "kept": [
+        "REAC:R-HSA-9619665"
+      ]
+    },
+    {
+      "case": 4,
+      "raw": [
+        "REAC:R-HSA-166016",
+        "REAC:R-HSA-166058",
+        "REAC:R-HSA-168249",
+        "REAC:R-HSA-168256",
+        "REAC:R-HSA-168898"
+      ],
+      "kept": [
+        "REAC:R-HSA-166016",
+        "REAC:R-HSA-168249",
+        "REAC:R-HSA-168898"
+      ]
+    },
+    {
+      "case": 5,
+      "raw": [
+        "REAC:R-HSA-165159",
+        "REAC:R-HSA-168638",
+        "REAC:R-HSA-3371571",
+        "REAC:R-HSA-5633007",
+        "REAC:R-HSA-9711097"
+      ],
+      "kept": [
+        "REAC:R-HSA-165159",
+        "REAC:R-HSA-5633007"
+      ]
+    },
+    {
+      "case": 6,
+      "raw": [
+        "REAC:R-HSA-1474244",
+        "REAC:R-HSA-1474290",
+        "REAC:R-HSA-1650814",
+        "REAC:R-HSA-2022090",
+        "REAC:R-HSA-8948216"
+      ],
+      "kept": [
+        "REAC:R-HSA-1474244",
+        "REAC:R-HSA-1474290",
+        "REAC:R-HSA-1650814",
+        "REAC:R-HSA-2022090",
+        "REAC:R-HSA-8948216"
+      ]
+    },
+    {
+      "case": 7,
+      "raw": [
+        "REAC:R-HSA-1640170",
+        "REAC:R-HSA-5693537",
+        "REAC:R-HSA-5693568",
+        "REAC:R-HSA-6783310",
+        "REAC:R-HSA-73894"
+      ],
+      "kept": [
+        "REAC:R-HSA-5693537",
+        "REAC:R-HSA-5693568",
+        "REAC:R-HSA-6783310",
+        "REAC:R-HSA-73894"
+      ]
+    },
+    {
+      "case": 8,
+      "raw": [
+        "REAC:R-HSA-168256",
+        "REAC:R-HSA-449147",
+        "REAC:R-HSA-6798695",
+        "REAC:R-HSA-6799990",
+        "REAC:R-HSA-9616222"
+      ],
+      "kept": []
+    },
+    {
+      "case": 9,
+      "raw": [
+        "REAC:R-HSA-112314",
+        "REAC:R-HSA-112315",
+        "REAC:R-HSA-112316",
+        "REAC:R-HSA-1296071",
+        "REAC:R-HSA-977443"
+      ],
+      "kept": [
+        "REAC:R-HSA-112314",
+        "REAC:R-HSA-112315",
+        "REAC:R-HSA-112316",
+        "REAC:R-HSA-1296071",
+        "REAC:R-HSA-977443"
+      ]
+    }
+  ],
+  "autonomous": {
+    "imageIMF": {
+      "species": "sus_scrofa",
+      "n": 162,
+      "hits": 1,
+      "p": 6.14159e-08,
+      "tested": 308000,
+      "review": {
+        "claims": {
+          "insufficient": 1,
+          "supported": 1
+        },
+        "leads": 1,
+        "warnings": 1,
+        "enrichment": "skipped",
+        "terms": 0,
+        "reason": "少于三个不同基因",
+        "checked_calls": 162,
+        "sensitivity": {
+          "n": 161,
+          "p": 0.001722,
+          "decision": "不再达到原阈值，信号对单个体敏感"
+        }
+      },
+      "events": [
+        "status",
+        "prepare",
+        "heritability",
+        "associate",
+        "annotate",
+        "report"
+      ],
+      "identical_scan": true
+    },
+    "pairedImage": {
+      "species": "sus_scrofa",
+      "n": 161,
+      "hits": 1,
+      "p": 6.63411e-08,
+      "tested": 308000,
+      "review": {
+        "claims": {
+          "insufficient": 1,
+          "supported": 1
+        },
+        "leads": 1,
+        "warnings": 1,
+        "enrichment": "skipped",
+        "terms": 0,
+        "reason": "少于三个不同基因",
+        "checked_calls": 161,
+        "sensitivity": {
+          "n": 160,
+          "p": 0.00174881,
+          "decision": "不再达到原阈值，信号对单个体敏感"
+        }
+      },
+      "events": [
+        "status",
+        "prepare",
+        "heritability",
+        "associate",
+        "annotate",
+        "report"
+      ],
+      "identical_scan": true
+    },
+    "NIR": {
+      "species": "sus_scrofa",
+      "n": 161,
+      "hits": 2,
+      "p": 4.84103e-08,
+      "tested": 308000,
+      "review": {
+        "claims": {
+          "insufficient": 3,
+          "supported": 3
+        },
+        "leads": 2,
+        "warnings": 2,
+        "enrichment": "skipped",
+        "terms": 0,
+        "reason": "不足三个 LD 分组或未提供 LD 归组",
+        "checked_calls": 322,
+        "sensitivity": {
+          "n": 160,
+          "p": 9.7188e-05,
+          "decision": "不再达到原阈值，信号对单个体敏感"
+        }
+      },
+      "events": [
+        "status",
+        "prepare",
+        "heritability",
+        "associate",
+        "annotate",
+        "report"
+      ],
+      "identical_scan": true
+    },
+    "CD8": {
+      "species": "mus_musculus",
+      "n": 1410,
+      "hits": 20,
+      "p": 2.47166e-15,
+      "tested": 9113,
+      "lead": "rs13482968",
+      "review": {
+        "claims": {
+          "supported": 40,
+          "insufficient": 3
+        },
+        "leads": 7,
+        "warnings": 0,
+        "enrichment": "skipped",
+        "terms": 0,
+        "reason": "不足三个 LD 分组或未提供 LD 归组",
+        "checked_calls": 0,
+        "sensitivity": {
+          "snp": "rs13482968",
+          "n": 1409,
+          "p": 2.67911e-15,
+          "decision": "仍达到原阈值"
+        }
+      },
+      "events": [
+        "status",
+        "prepare",
+        "heritability",
+        "associate",
+        "annotate",
+        "report"
+      ],
+      "identical_scan": true
+    },
+    "MCH": {
+      "species": "mus_musculus",
+      "n": 1580,
+      "hits": 3,
+      "p": 7.83613e-09,
+      "tested": 9113,
+      "lead": "rs6248193",
+      "review": {
+        "claims": {
+          "supported": 24,
+          "unavailable": 9
+        },
+        "leads": 3,
+        "warnings": 0,
+        "enrichment": "skipped",
+        "terms": 0,
+        "reason": "缺少本次可检验基因背景",
+        "checked_calls": 0,
+        "sensitivity": {
+          "snp": "rs6248193",
+          "n": 1579,
+          "p": 2.18464e-09,
+          "decision": "仍达到原阈值"
+        }
+      },
+      "events": [
+        "status",
+        "prepare",
+        "heritability",
+        "associate",
+        "annotate",
+        "report"
+      ],
+      "identical_scan": true
+    },
+    "CC": {
+      "species": "triticum_aestivum",
+      "n": 156,
+      "hits": 0,
+      "p": 0.00271548,
+      "tested": 547,
+      "lead": "m11730",
+      "review": {
+        "claims": {},
+        "leads": 0,
+        "warnings": 0,
+        "enrichment": "skipped",
+        "terms": 0,
+        "reason": "少于三个不同基因",
+        "checked_calls": 0
+      },
+      "events": [
+        "status",
+        "prepare",
+        "heritability",
+        "associate",
+        "annotate",
+        "report"
+      ],
+      "identical_scan": true
+    },
+    "source_CC": {
+      "species": "triticum_aestivum",
+      "n": 156,
+      "hits": 0,
+      "p": 0.00523369,
+      "tested": 547,
+      "lead": "m11730",
+      "review": {
+        "claims": {},
+        "leads": 0,
+        "warnings": 0,
+        "enrichment": "skipped",
+        "terms": 0,
+        "reason": "少于三个不同基因",
+        "checked_calls": 0
+      },
+      "events": [
+        "status",
+        "prepare",
+        "heritability",
+        "associate",
+        "annotate",
+        "report"
+      ],
+      "identical_scan": true
+    }
+  },
+  "historical": {
+    "background_size": 19962,
+    "library": "1087522985902c71a48e1a52b3c7edfd401f4ba5d7765cad03a8c372d1a24a8e",
+    "manifest": "433b8250824a4e191bab709ff576cb2031b8dfd945c0f7ccd54967684f1f135c",
+    "results": {
+      "ttn-primary": {
+        "claims": {
+          "supported": 489,
+          "insufficient": 489
+        },
+        "leads": 17,
+        "warnings": 0,
+        "enrichment": "tested",
+        "terms": 0,
+        "reason": "",
+        "checked_calls": 0
+      },
+      "ltn-primary": {
+        "claims": {
+          "insufficient": 354,
+          "supported": 354
+        },
+        "leads": 8,
+        "warnings": 0,
+        "enrichment": "tested",
+        "terms": 0,
+        "reason": "",
+        "checked_calls": 0
+      },
+      "rtn-primary": {
+        "claims": {
+          "supported": 338,
+          "insufficient": 338
+        },
+        "leads": 10,
+        "warnings": 0,
+        "enrichment": "tested",
+        "terms": 0,
+        "reason": "",
+        "checked_calls": 0
+      },
+      "bf-primary": {
+        "claims": {
+          "supported": 149,
+          "insufficient": 149
+        },
+        "leads": 18,
+        "warnings": 0,
+        "enrichment": "tested",
+        "terms": 0,
+        "reason": "",
+        "checked_calls": 0
+      },
+      "bf-sensitivity": {
+        "claims": {
+          "insufficient": 163,
+          "supported": 163
+        },
+        "leads": 18,
+        "warnings": 0,
+        "enrichment": "tested",
+        "terms": 0,
+        "reason": "",
+        "checked_calls": 0
+      },
+      "lmd-primary": {
+        "claims": {
+          "supported": 100,
+          "insufficient": 100
+        },
+        "leads": 5,
+        "warnings": 0,
+        "enrichment": "tested",
+        "terms": 0,
+        "reason": "",
+        "checked_calls": 0
+      },
+      "lmd-sensitivity": {
+        "claims": {
+          "supported": 48,
+          "insufficient": 48
+        },
+        "leads": 4,
+        "warnings": 0,
+        "enrichment": "tested",
+        "terms": 0,
+        "reason": "",
+        "checked_calls": 0
+      },
+      "lmp-primary": {
+        "claims": {
+          "supported": 47,
+          "insufficient": 47
+        },
+        "leads": 2,
+        "warnings": 0,
+        "enrichment": "skipped",
+        "terms": 0,
+        "reason": "不足三个 LD 分组或未提供 LD 归组",
+        "checked_calls": 0
+      },
+      "lmp-sensitivity": {
+        "claims": {
+          "supported": 73,
+          "insufficient": 73
+        },
+        "leads": 3,
+        "warnings": 0,
+        "enrichment": "tested",
+        "terms": 0,
+        "reason": "",
+        "checked_calls": 0
+      },
+      "tpd-primary": {
+        "claims": {
+          "supported": 8,
+          "insufficient": 8
+        },
+        "leads": 3,
+        "warnings": 0,
+        "enrichment": "tested",
+        "terms": 0,
+        "reason": "",
+        "checked_calls": 0
+      }
+    }
+  },
+  "mc4r_counts": {
+    "insufficient": 3,
+    "supported": 13
+  }
+}

@@ -84,6 +84,8 @@ def invoke(plan, action):
             "models": {t: plan.models(t) for t in plan.traits},
             "steps": plan.steps,
             "online": plan.ann.get("online", False),
+            "public_gene_sets": plan.review.get("online", False),
+            "public_gene_lookup": plan.review.get("gene_online", False),
         }
     else:
         brief = read_object(plan.root / action / "summary.json")

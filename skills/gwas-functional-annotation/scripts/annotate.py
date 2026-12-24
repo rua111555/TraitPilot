@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "_shared"))
 from heritability_gate import read_object
 from locus_evidence import STAGE, check_summary, pipeline_inputs, run, verify
 from verify_core import Report
+from biological_review import post_annotation
 
 
 def main():
@@ -29,12 +30,23 @@ def main():
     try:
         if args.run_dir:
             root = args.run_dir
-            path, cfg, extra = pipeline_inputs(root, read_object(root / "run.params.json"))
+            params = read_object(root / "run.params.json")
+            path, cfg, extra = pipeline_inputs(root, params)
+            review_cfg = params.get("review", {})
         else:
             path, cfg, extra = args.signals, read_object(args.config), [args.config]
+            review_cfg = cfg.pop("review", {})
         if not args.verify_only and not args.check_summary:
             run(path, cfg, extra, out)
         result = verify(path, cfg, extra, out)
+        if not args.verify_only and not args.check_summary:
+            post_annotation(result, path, out, review_cfg, args.run_dir)
+        if args.run_dir or review_cfg or (out/"review.json").exists():
+            post_annotation(result, path, out, review_cfg, args.run_dir, check=True)
+            rep.add("locus.review", "hard", True)
+            print(f"回查与逐条核验报告 {out}/review.md")
+        else:
+            print("旧版独立快照仅核验位点，未附生物学复核。")
         if args.check_summary:
             check_summary(result, args.check_summary.read_text(encoding="utf-8"))
             print("摘要标识已对齐，论述、因果和文献方向仍需复核。")

@@ -15,7 +15,9 @@ skills/<name>/scripts/…         # 可选：脚本
 
 ## 本目录内容
 
-22 个技能，覆盖 WGS、GWAS、表型提取和育种分析。GWAS 子技能包括表型对齐 `gwas-pheno-align`、关联前 SNP 遗传力筛查 `gwas-heritability` 和功能解读 `gwas-functional-annotation`。独立的 `genomic-breeding` 支持种质评价、祖源结构和预测。
+24 个技能，覆盖 WGS、GWAS、表型提取和育种分析。GWAS 子技能包括表型对齐 `gwas-pheno-align`、关联前 SNP 遗传力筛查 `gwas-heritability` 和功能解读 `gwas-functional-annotation`。独立的 `genomic-breeding` 支持种质评价、祖源结构和预测。
+
+[多物种功能分析与逐条核验](../docs/biological-review.md) 由 `gwas-gene-set-analysis` 和 `gwas-biological-verification` 提供。
 
 ## 模型权重（未随仓库分发）
 
